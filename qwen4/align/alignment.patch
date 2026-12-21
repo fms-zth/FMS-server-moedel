@@ -1,0 +1,21 @@
+--- a/sglang/srt/managers/tokenizer_manager.py
++++ b/sglang/srt/managers/tokenizer_manager.py
+@@ -2638,6 +2638,18 @@
+                 tokenized_obj.rid = tmp_obj.regenerate_rid()
+                 tokenized_obj.sampling_params = copy.copy(tokenized_obj.sampling_params)
+                 tokenized_obj.sampling_params.max_new_tokens = 0
++                # Only the disposable parallel-sampling prefill copy, plain token requests.
++                original = tokenized_objs[i]
++                if (original.input_ids is not None and original.input_text is None
++                        and original.mm_inputs is None and original.input_embeds is None
++                        and original.token_type_ids is None and not original.return_logprob
++                        and original.session_id is None and original.routed_dp_rank is not None
++                        and original.sampling_params.max_new_tokens):
++                    page = self.server_args.resolved_dict().get("page_size")
++                    if page and page > 1:
++                        limit = (len(original.input_ids) - 1) // page * page
++                        if limit > 0:
++                            tokenized_obj.input_ids = original.input_ids[:limit]
+                 tokenized_obj.stream = False
+                 self._init_req_state(tmp_obj)
+                 request_states[tmp_obj.rid] = self.rid_to_state[tmp_obj.rid]

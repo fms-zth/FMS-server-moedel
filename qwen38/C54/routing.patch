@@ -1,0 +1,112 @@
+--- a/sglang/srt/managers/io_struct.py
++++ b/sglang/srt/managers/io_struct.py
+@@ -1318,6 +1318,9 @@
+     # IPC senders decode as None.
+     mm_routing_labels: Optional[Dict[str, List[str]]] = None
+ 
++    # Internal soft hint. Preserve explicit caller routing and append-only IPC.
++    inherited_sample_rank: Optional[int] = None
++
+     def wrap_pickle_fields(self):
+         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
+         self.positional_embed_overrides = wrap_object_fields_as_pickle(
+--- a/sglang/srt/managers/data_parallel_controller.py
++++ b/sglang/srt/managers/data_parallel_controller.py
+@@ -870,6 +870,16 @@
+             logger.debug(f"Direct routing to DP rank {rank}")
+             sock_send(self.workers[rank], req)
+             return True
++        # The parent chose its own worker. If it vanished, defer to the
++        # configured load balancer instead of dispatching to a dead worker.
++        inherited = getattr(req, "inherited_sample_rank", None)
++        if (
++            type(inherited) is int and 0 <= inherited < len(self.workers)
++            and inherited in self._active_workers
++            and self.workers[inherited] is not None
++        ):
++            sock_send(self.workers[inherited], req)
++            return True
+         return False
+ 
+     def round_robin_scheduler(self, req: Req):
+--- a/sglang/srt/managers/tokenizer_manager.py
++++ b/sglang/srt/managers/tokenizer_manager.py
+@@ -2430,6 +2430,21 @@
+                 *(self._tokenize_one_request(obj) for obj in objs)
+             )
+ 
++            # One decision per request, including a batch of prompts. No
++            # cross-request mapping. Only enable for unified DP inference.
++            affinity = os.environ.get("SGLANG_C54_MODE", "off")
++            audit = os.environ.get("SGLANG_C54_AUDIT") == "1"
++            if audit and (modefile := os.environ.get("SGLANG_C54_TEST_MODE_FILE")):
++                with open(modefile, "r", encoding="ascii") as control:
++                    affinity = control.read().strip()
++            if (
++                self.disaggregation_mode != DisaggregationMode.NULL
++                or self.elastic_worker_count <= 1
++                or not isinstance(obj, GenerateReqInput)
++            ):
++                affinity = "off"
++            parents = {}
++
+             # Cache the common prefix for parallel sampling
+             for i in range(batch_size):
+                 tmp_obj = copy.copy(objs[i])
+@@ -2448,10 +2463,46 @@
+                 tokenized_obj.sampling_params = copy.copy(tokenized_obj.sampling_params)
+                 tokenized_obj.sampling_params.max_new_tokens = 0
+                 tokenized_obj.stream = False
++                # H20 hybrid-cache experiment: only shorten the *private*
++                # warmup copy to the largest reusable aligned prefix. All
++                # generated samples retain the full input and sampling params.
++                page = int(os.environ.get("SGLANG_C54_PAGE_TOKENS", "0"))
++                if (
++                    affinity == "request-page"
++                    and page > 0 and tokenized_obj.input_ids is not None
++                    and len(tokenized_obj.input_ids) > page
++                    and tokenized_obj.mm_inputs is None
++                    and tokenized_obj.input_embeds is None
++                    and tokenized_obj.token_type_ids is None
++                    and tokenized_obj.positional_embed_overrides is None
++                    and tokenized_obj.session_params is None
++                    and not tokenized_obj.return_logprob
++                    and not getattr(tokenized_obj, "lora_id", None)
++                    and not getattr(tokenized_obj, "kv_hints", None)
++                    and not getattr(tokenized_obj, "custom_logit_processor", None)
++                ):
++                    warm_len = ((len(tokenized_obj.input_ids) - 1) // page) * page
++                    tokenized_obj.input_ids = tokenized_obj.input_ids[:warm_len]
+                 self._init_req_state(tmp_obj)
+                 request_states[tmp_obj.rid] = self.rid_to_state[tmp_obj.rid]
+                 await self._send_one_request(tokenized_obj)
+-                await self._wait_one_response(tmp_obj, request).__anext__()
++                warm_reply = await self._wait_one_response(tmp_obj, request).__anext__()
++                meta = (warm_reply.get("meta_info") or {}) if isinstance(warm_reply, dict) else {}
++                rank = meta.get("dp_rank")
++                if (
++                    affinity in ("request", "request-page")
++                    and tokenized_objs[i].routed_dp_rank is None
++                    and type(rank) is int and 0 <= rank < self.elastic_worker_count
++                ):
++                    tokenized_objs[i].inherited_sample_rank = rank
++                if audit:
++                    parents[i] = tmp_obj.rid
++                    logger.info(
++                        "C54_PARENT mode=%s id=%s rank=%s len=%s cached=%s hint=%s explicit=%s",
++                        affinity, tmp_obj.rid, rank, meta.get("prompt_tokens"),
++                        meta.get("cached_tokens"), getattr(tokenized_objs[i], "inherited_sample_rank", None),
++                        getattr(tokenized_objs[i], "routed_dp_rank", None),
++                    )
+ 
+             # Retain initial states until all warmups succeed so errors can
+             # release their LoRA references. Sampling requests take ownership below.
+@@ -2478,6 +2529,8 @@
+                             copy.copy(item) for item in tokenized_obj.mm_inputs.mm_items
+                         ]
+                     tokenized_obj.rid = tmp_obj.regenerate_rid()
++                    if audit:
++                        logger.info("C54_BRANCH parent=%s id=%s sample=%d", parents[i], tokenized_obj.rid, sample_index)
+                     self._init_req_state(tmp_obj)
+                     state = self.rid_to_state[tmp_obj.rid]
+                     request_states[tmp_obj.rid] = state

@@ -1,0 +1,139 @@
+--- a/overlay/src/sglang/kernels/ops/attention/dsv4/hcu_paged_mla.py
++++ b/overlay/src/sglang/kernels/ops/attention/dsv4/hcu_paged_mla.py
+@@ -131,7 +131,7 @@
+         return matrix_mla(q=q,k_cache=k_cache,indices=indices,topk_length=topk_length,
+                           attn_sink=attn_sink,head_dim_v=head_dim_v,softmax_scale=softmax_scale,
+                           extra_k_cache=extra_k_cache,extra_indices_in_kvcache=extra_indices_in_kvcache,
+-                          extra_topk_length=extra_topk_length)
++                          extra_topk_length=extra_topk_length,_ctx28=_.get("_ctx28"))
+     q3=q.reshape(n,h,d)
+     if q3.stride(-1)!=1: q3=q3.contiguous()
+     idx=indices.reshape(n,-1)
+--- a/overlay/src/sglang/kernels/ops/attention/dsv4/hcu_paged_mla_tensor.py
++++ b/overlay/src/sglang/kernels/ops/attention/dsv4/hcu_paged_mla_tensor.py
+@@ -99,6 +99,18 @@
+     newpage=tl.load(M+tl.where(good,idx//PS,0),mask=good,other=0)-1
+     tl.store(R+loc,tl.where(good,newpage*PS+idx%PS,idx),mask=loc<size)
+ 
++@triton.jit
++def _swa_mark28(I,A,size,pages,PS:tl.constexpr,B:tl.constexpr):
++    pid=tl.program_id(0)
++    col=tl.arange(0,B)
++    pos=pid*B+col
++    idx=tl.load(I+pos,mask=pos<size,other=-1)
++    page=idx//PS
++    # Skip an atomic only when this block has already encountered this same valid page.
++    previous=tl.load(I+pos-1,mask=(col>0)&(pos<size),other=-1)
++    ok=(idx>=0)&(page<pages)&((col==0)|(previous<0)|(previous//PS!=page))
++    tl.atomic_or(A+tl.where(ok,page,0),1,mask=ok,sem='relaxed')
++
+ def compact(cache,idx):
+     # Read only valid V4 pages. Negatives/padding stay in place and lengths are unchanged.
+     if (cache.ndim!=4 or cache.shape[-2:]!=(1,584) or cache.element_size()!=1
+@@ -108,7 +120,14 @@
+     pages,ps=cache.shape[:2]
+     n=idx.numel()
+     active=torch.zeros(pages,dtype=torch.int32,device=idx.device)
+-    _mark[(triton.cdiv(n,512),)](idx,active,n,pages,ps,512,num_warps=4)
++    # Apply only to the 128-wide SWA page lists measured on BW1101.
++    if idx.ndim==2 and idx.shape[1]==128 and ps==256 and n>=128*1024 and pages<=1024:
++        _swa_mark28[(triton.cdiv(n,512),)](idx,active,n,pages,ps,512,num_warps=4)
++        if not globals().get('_mark_logged28',False):
++            os.write(2,('C53 swa pid=%d rows=%d w=128 pages=%d ps=256\n'%(os.getpid(),idx.shape[0],pages)).encode())
++            globals()['_mark_logged28']=True
++    else:
++        _mark[(triton.cdiv(n,512),)](idx,active,n,pages,ps,512,num_warps=4)
+     selected=torch.nonzero(active).flatten()
+     if selected.numel()==0 or selected.numel()*ps>262144:
+         return cache,idx
+@@ -120,6 +139,40 @@
+     _map[(triton.cdiv(n,512),)](idx,mapping,remap,n,pages,ps,512,num_warps=4)
+     return dst,remap
+ 
++
++def _same_forward_extra28(cache,idx,ctx):
++    # Only the source layer writes a given compressed buffer. SWA is layer-local.
++    if ctx is None or idx.ndim!=2 or idx.shape[1]!=512 or cache.shape[-2:]!=(1,584):
++        return compact(cache,idx)
++    batch,layer,owner=ctx
++    prior=batch.__dict__.pop('_compact_extra28',None)
++    group=2+((layer-2)//6)*6 if layer<20 else 20+((layer-20)//4)*4
++    last=group+(5 if layer<20 else 3)
++    if owner!=(group if layer<20 else 20):
++        return compact(cache,idx)
++    sig=(owner,group,cache.data_ptr(),tuple(cache.shape),cache.stride(),cache.dtype,
++         idx.shape,idx.dtype,idx.device,torch.cuda.current_stream().cuda_stream)
++    hit=(layer!=group and prior is not None and prior[0]==layer-1 and prior[1]==sig
++         and torch.equal(idx,prior[2]))
++    if hit:
++        _,_,saved,dst,newidx=prior
++    else:
++        dst,newidx=compact(cache,idx)
++        if dst.dtype!=torch.bfloat16 or dst.shape[-1]!=512:
++            return dst,newidx
++        saved=idx.clone()
++    if layer<last:
++        batch.__dict__['_compact_extra28']=(layer,sig,saved,dst,newidx)
++    stats=globals().get('_reuse_counts28')
++    if stats is None:
++        stats=[0,0,0];globals()['_reuse_counts28']=stats
++    stats[0]+=1
++    stats[1]+=int(hit)
++    stats[2]+=int(layer!=group and not hit)
++    if stats[0] in (1,2,38) or stats[0]%608==0:
++        os.write(2,('C53 shared pid=%d n=%d calls=%d hits=%d fallbacks=%d layer=%d\n' %
++             (os.getpid(),idx.shape[0],*stats,layer)).encode())
++    return dst,newidx
+ 
+ def paged_sparse_mla(*,q,k_cache,indices,topk_length=None,attn_sink=None,
+  head_dim_v=512,softmax_scale=None,extra_k_cache=None,extra_indices_in_kvcache=None,extra_topk_length=None,**_):
+@@ -138,8 +191,19 @@
+  use_tile = h==64 and n>=24 and extra_k_cache is not None and has_extra
+  bh = 64 if use_tile else 16
+  if use_tile and has_extra and n>=1024 and not torch.cuda.is_current_stream_capturing():
++    if not globals().get('_late_alloc28',False):
++        # Set once after weight, graph and KV pool allocation. Only in this process.
++        import time as _time28
++        _cfg28=os.environ['OPT28_SIZE_CLASSES']
++        if os.getenv('PYTORCH_ALLOC_CONF') or os.getenv('PYTORCH_CUDA_ALLOC_CONF'):
++            raise RuntimeError('allocator already configured')
++        _before28=(torch.cuda.memory_allocated(),torch.cuda.memory_reserved())
++        torch.cuda.memory._set_allocator_settings(_cfg28)
++        globals()['_late_alloc28']=True
++        _meta28=dict(pid=os.getpid(),when=_time28.time(),n=n,before=_before28,config=_cfg28,backend=torch.cuda.memory.get_allocator_backend())
++        os.write(2,('C53 late '+json.dumps(_meta28)+'\n').encode())
+     k_cache,idx=compact(k_cache,idx)
+-    extra,eidx=compact(extra,eidx)
++    extra,eidx=_same_forward_extra28(extra,eidx,_.get('_ctx28'))
+  if use_tile and not torch.cuda.is_current_stream_capturing():
+     _shapes=globals().setdefault('_seen22',set())
+     _key=(n,h,bh,k_cache.shape[1],extra.shape[1],k_cache.dtype,extra.dtype,eidx.shape[-1])
+@@ -152,7 +216,7 @@
+     if _seen_num==1 or _seen_num%256==0:
+         _stats=torch.cuda.memory_stats()
+         _mkeys=('allocated_bytes.all.current','allocated_bytes.all.peak','reserved_bytes.all.current','reserved_bytes.all.peak','inactive_split_bytes.all.current','num_alloc_retries','num_ooms')
+-        _line='item22 alloc pid=%d n=%d count=%d config=%s ' % (os.getpid(),n,_seen_num,os.getenv('PYTORCH_ALLOC_CONF','default'))
++        _line='item22 alloc pid=%d n=%d count=%d config=%s ' % (os.getpid(),n,_seen_num,os.environ['OPT28_SIZE_CLASSES'] if globals().get('_late_alloc28') else 'initial')
+         os.write(2,(_line+' '.join('%s=%d' % (k,_stats.get(k,-1)) for k in _mkeys)+'\n').encode())
+  k8,kb,k16=_views(k_cache);e8,eb,e16=_views(extra)
+  forced=int(os.environ.get('SGLANG_HCU_TENSOR_MLA_SPLITS','0'))
+--- a/overlay/src/sglang/srt/layers/attention/deepseek_v4_backend.py
++++ b/overlay/src/sglang/srt/layers/attention/deepseek_v4_backend.py
+@@ -5401,6 +5401,17 @@
+             extra_indices=extra_indices,
+             extra_topk_lengths=extra_topk_lengths,
+         )
++        # A view can only survive within this forward and the same index interval.
++        if (_is_hcu and self.is_dsv41 and compress_ratio in (1,2)
++            and q.shape[0]>=1024 and q.shape[1:]==(1,64,512)
++            and logical_forward_mode.is_extend_without_speculative()
++            and envs.SGLANG_HACK_FLASHMLA_BACKEND.get()=='hcu_triton'
++            and os.environ.get('SGLANG_HCU_MLA_MATRIX')=='1'
++            and not torch.cuda.is_current_stream_capturing()
++            and hasattr(forward_batch,'__dict__')
++            and tuple(self.token_to_kv_pool.kv_source_layers)==(2,8,14,20)
++            and 2<=layer_id<40):
++            input_dict['_ctx28']=(forward_batch,layer_id,self.token_to_kv_pool.source_layer_of(layer_id))
+         o = self._call_flash_mla_with_kvcache(
+             input_dict=input_dict,
+             compress_ratio=compress_ratio,

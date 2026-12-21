@@ -1,0 +1,404 @@
+--- /dev/null
++++ b/sglang/kernels/jit/csrc/elementwise/qsa_exact.cuh
+@@ -0,0 +1,312 @@
++// One CTA per visible interval. No candidate lists, workspace, or score copies.
++#include <sgl_kernel/tensor.h>
++#include <sgl_kernel/utils.h>
++#include <sgl_kernel/utils.cuh>
++#include <tvm/ffi/container/tensor.h>
++
++namespace sglang {
++namespace qsa_exact {
++constexpr int kThreadsPerBlock = 1024;
++constexpr int kWarps = kThreadsPerBlock / 32;
++constexpr unsigned full = 0xffffffffu;
++
++struct Params {
++  const float* input;
++  const int32_t* row_starts;
++  int32_t* indices;
++  const int32_t* lengths;
++  int64_t input_stride;
++};
++
++// IEEE ordered bits, collapsing signed zeros. Reserve 0 for masked lanes.
++SGL_DEVICE unsigned ordered(float x) {
++  unsigned u = __float_as_uint(x);
++  if ((u << 1) == 0) u = 0;
++  if ((u & 0x7fffffffu) > 0x7f800000u) return 1;  // Visible NaNs tie below -infinity.
++  return u ^ ((u >> 31) ? full : 0x80000000u);
++}
++
++SGL_DEVICE int inclusive(int x, int lane) {
++#pragma unroll
++  for (int i = 1; i < 32; i *= 2) {
++    int y = __shfl_up_sync(full, x, i);
++    if (lane >= i) x += y;
++  }
++  return x;
++}
++
++// Descending histogram scan. Return zero for a missing coarse rank.
++// A resolved bin can be included in full without reading finer digits.
++struct Choice {
++  int digit, rank, resolved;
++};
++
++template <int Bins>
++SGL_DEVICE Choice choose(const int* hist, int need) {
++  __shared__ Choice selected;
++  __shared__ int totals[Bins / 32];
++  const int t = threadIdx.x, lane = t % 32, warp = t / 32;
++  if (t == 0) selected = {0, 0, 0};
++  __syncthreads();
++  int count = t < Bins ? hist[Bins - 1 - t] : 0;
++  int end = inclusive(count, lane);
++  if (lane == 31 && t < Bins) totals[warp] = end;
++  __syncthreads();
++  if (t < Bins) {
++#pragma unroll
++    for (int w = 0; w < Bins / 32; ++w)
++      if (w < warp) end += totals[w];
++    if (end >= need && end - count < need) selected = {Bins - 1 - t, need - (end - count), end == need};
++  }
++  __syncthreads();
++  Choice result = selected;
++  __syncthreads();
++  return result;
++}
++
++template <int K, bool PDL>
++__global__ __launch_bounds__(kThreadsPerBlock, 2) void select_kernel(const Params __grid_constant__ p) {
++  static_assert(K == 512 && kWarps == 32);
++  device::PDLWaitPrimary<PDL>();
++  const int row = blockIdx.x, t = threadIdx.x, lane = t % 32, warp = t / 32;
++  const int n = p.lengths[row];
++  auto out = p.indices + int64_t(row) * K;
++  if (n <= K) {
++    if (t < K) out[t] = t < n ? t : -1;  // decode may intentionally leave these scores unwritten
++    device::PDLTriggerSecondary<PDL>();
++    return;
++  }
++  const float* x = p.input + row * p.input_stride + (p.row_starts ? p.row_starts[row] : 0);
++  // Endpoints only gate the check. Every visible key must agree before
++  // the CTA can return the first K indices. No assumption about padding.
++  const unsigned first = ordered(x[0]);
++  if (first == ordered(x[n - 1])) {
++    bool same = true;
++#pragma unroll 8
++    for (int i = t; i < n; i += kThreadsPerBlock) same &= ordered(x[i]) == first;
++    if (__syncthreads_and(same)) {
++      if (t < K) out[t] = t;
++      device::PDLTriggerSecondary<PDL>();
++      return;
++    }
++  }
++  __shared__ int hist[512], better[kWarps], equal[kWarps];
++  unsigned prefix = 0, mask = 0;
++  int need = K;
++  // Within one mask tile we can refine the low bits directly. Wider
++  // intervals always use full-width radix scans plus tiled emission.
++  bool local = false;
++  // Find the Kth ordered key by counting ALL remaining matches on each pass.
++#pragma unroll
++  for (int pass = 0; pass <= 4; ++pass) {
++    // Monotone coarse bins for typical positive QSA scores. Edge bins
++    // restart with the full IEEE key, with no assumptions about score range.
++    if ((pass == 1 || pass == 2) && mask == 0xffff0000u) continue;
++    int shift = pass == 0 ? 16 : 32 - pass * 8;
++    int bins = pass == 0 ? 512 : 256;
++    if (t < bins) hist[t] = 0;
++    __syncthreads();
++    for (int base = 0; base < n; base += 8 * kThreadsPerBlock) {
++      unsigned keys[8];
++#pragma unroll
++      for (int j = 0; j < 8; ++j) {
++        int i = base + t + j * kThreadsPerBlock;
++        keys[j] = i < n ? (pass == 0 ? __float_as_uint(x[i]) : ordered(x[i])) : 0;
++      }
++#pragma unroll
++      for (int j = 0; j < 8; ++j) {
++        unsigned key = keys[j];
++        if (pass == 0) {
++          // The coarse interior contains positive values only. A negative
++          // value or NaN cannot rank in it; count +inf in the high edge.
++          // A missing rank restarts with every bit of the ordered key.
++          if (key >= 0x3f410000u && key <= 0x7f800000u)
++            atomicAdd(hist + min(511, int(key >> 16) - 0x3f40), 1);
++        } else if (key && (key & mask) == prefix) {
++          int d = int((key >> shift) & 255);
++          unsigned peers = __match_any_sync(__activemask(), d);
++          if (lane == __ffs(peers) - 1) atomicAdd(hist + d, __popc(peers));
++        }
++      }
++    }
++    Choice choice = pass == 0 ? choose<512>(hist, need) : choose<256>(hist, need);
++    int digit = choice.digit;
++    if (pass == 0 && (digit == 0 || digit == 511)) continue;
++    if (pass == 0) {
++      prefix = unsigned(digit + 0xbf40) << 16;
++      mask = 0xffff0000u;
++    } else {
++      prefix |= unsigned(digit) << shift;
++      mask |= 255u << shift;
++    }
++    need = choice.rank;
++    int done = choice.resolved;
++    local = pass == 0 && n <= 64 * kThreadsPerBlock && !done;
++    if (local || done) break;
++  }
++
++  // Tile masks cover every visible position. Each thread scans up to two
++  // consecutive 32-bit masks. Carry the prefix across as many tiles as needed.
++  constexpr int tile = 64 * kThreadsPerBlock;
++  __shared__ unsigned gt[2 * kThreadsPerBlock], eq[2 * kThreadsPerBlock];
++  int emitted = 0;
++  for (int base = 0; base < n; base += tile) {
++    int size = min(tile, n - base);
++#pragma unroll 4
++    for (int j = 0; j < size; j += kThreadsPerBlock) {
++      int i = j + t;
++      // The interior coarse bin has strictly positive, normal endpoints.
++      // Both comparisons are false for NaN and the masked lanes.
++      float value = i < size ? x[base + i] : 0.0f;
++      unsigned above, same;
++      if (local) {
++        float low = __uint_as_float(prefix & 0x7fffffffu);
++        float high = __uint_as_float((prefix & 0x7fffffffu) + 65536u);
++        above = __ballot_sync(full, value >= high);
++        same = __ballot_sync(full, value >= low) & ~above;
++      } else {
++        unsigned key = i < size ? ordered(value) : 0;
++        above = __ballot_sync(full, key > prefix);
++        same = __ballot_sync(full, key == prefix && i < size);
++      }
++      if (lane == 0) {
++        gt[i / 32] = above;
++        eq[i / 32] = same;
++      }
++    }
++    __syncthreads();
++    unsigned g0 = 64 * t < size ? gt[2 * t] : 0;
++    unsigned g1 = 64 * t + 32 < size ? gt[2 * t + 1] : 0;
++    unsigned e0 = 64 * t < size ? eq[2 * t] : 0;
++    unsigned e1 = 64 * t + 32 < size ? eq[2 * t + 1] : 0;
++    // For a single tile the masks already describe the entire interval.
++    // Refine set bits in place without rescanning non-candidates.
++    if (local) {
++#pragma unroll
++      for (int shift = 8; shift >= 0; shift -= 8) {
++        if (t < 256) hist[t] = 0;
++        __syncthreads();
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++          unsigned bits = h ? e1 : e0;
++          while (bits) {
++            int i = 64 * t + 32 * h + __ffs(bits) - 1;
++            unsigned d = (__float_as_uint(x[i]) >> shift) & 255;
++            unsigned peers = __match_any_sync(__activemask(), d);
++            if (lane == __ffs(peers) - 1) atomicAdd(hist + d, __popc(peers));
++            bits &= bits - 1;
++          }
++        }
++        Choice choice = choose<256>(hist, need);
++        need = choice.rank;
++        unsigned cutoff = choice.digit;
++        int done = choice.resolved;
++#pragma unroll
++        for (int h = 0; h < 2; ++h) {
++          unsigned bits = h ? e1 : e0;
++          unsigned higher = 0, same = 0;
++          while (bits) {
++            unsigned bit = bits & -bits;
++            int i = 64 * t + 32 * h + __ffs(bits) - 1;
++            unsigned d = (__float_as_uint(x[i]) >> shift) & 255;
++            if (d > cutoff) higher |= bit;
++            if (d == cutoff) same |= bit;
++            bits &= bits - 1;
++          }
++          if (h) {
++            g1 |= higher;
++            e1 = same;
++          } else {
++            g0 |= higher;
++            e0 = same;
++          }
++        }
++        __syncthreads();
++        if (done) break;
++      }
++    }
++    int a = __popc(g0) + __popc(g1), b = __popc(e0) + __popc(e1);
++    int ga = inclusive(a, lane), eb = inclusive(b, lane);
++    if (lane == 31) {
++      better[warp] = ga;
++      equal[warp] = eb;
++    }
++    __syncthreads();
++    int g = better[lane], e = equal[lane];
++    int all_g = inclusive(g, lane), all_e = inclusive(e, lane);
++    int before_g = ga - a + __shfl_sync(full, all_g - g, warp);
++    int before_e = eb - b + __shfl_sync(full, all_e - e, warp);
++    int pos = emitted + before_g + min(need, before_e);
++    int ties = need - before_e;
++#pragma unroll
++    for (int h = 0; h < 2; ++h) {
++      unsigned same = h ? e1 : e0;
++      unsigned above = h ? g1 : g0;
++      while (same && ties > 0) {
++        above |= same & -same;
++        same &= same - 1;
++        --ties;
++      }
++      while (above) {
++        out[pos++] = base + 64 * t + 32 * h + __ffs(above) - 1;
++        above &= above - 1;
++      }
++    }
++    int used = min(need, __shfl_sync(full, all_e, 31));
++    emitted += used + __shfl_sync(full, all_g, 31);
++    need -= used;
++    __syncthreads();
++  }
++  device::PDLTriggerSecondary<PDL>();
++}
++}  // namespace qsa_exact
++
++template <int kTopK, bool kUsePDL>
++struct QSAExactKernel {
++  static constexpr auto kernel = qsa_exact::select_kernel<kTopK, kUsePDL>;
++
++  static void run(const tvm::ffi::TensorView score, const tvm::ffi::Optional<tvm::ffi::TensorView> row_starts,
++                  const tvm::ffi::TensorView indices, const tvm::ffi::TensorView lengths) {
++    using namespace host;
++    auto B = SymbolicSize{"batch"};
++    auto L = SymbolicSize{"length"};
++    auto S = SymbolicSize{"input_stride"};
++    auto device = SymbolicDevice{};
++    device.set_options<kDLGPU>();
++
++    TensorMatcher({B, L})  // score
++        .with_strides({S, 1})
++        .with_dtype<fp32_t>()
++        .with_device(device)
++        .verify(score);
++    const int32_t* row_starts_ptr = nullptr;
++    if (row_starts.has_value()) {
++      TensorMatcher({B})  // row_starts
++          .with_dtype<int32_t>()
++          .with_device(device)
++          .verify(row_starts.value());
++      row_starts_ptr = static_cast<const int32_t*>(row_starts.value().data_ptr());
++    }
++    TensorMatcher({B, kTopK})  // indices
++        .with_dtype<int32_t>()
++        .with_device(device)
++        .verify(indices);
++    TensorMatcher({B})  // lengths
++        .with_dtype<int32_t>()
++        .with_device(device)
++        .verify(lengths);
++
++    const auto params = qsa_exact::Params{
++        .input = static_cast<const float*>(score.data_ptr()),
++        .row_starts = row_starts_ptr,
++        .indices = static_cast<int32_t*>(indices.data_ptr()),
++        .lengths = static_cast<const int32_t*>(lengths.data_ptr()),
++        .input_stride = S.unwrap(),
++    };
++
++    const auto num_rows = static_cast<uint32_t>(B.unwrap());
++    LaunchKernel(num_rows, qsa_exact::kThreadsPerBlock, device.unwrap()).enable_pdl(kUsePDL)(kernel, params);
++  }
++};
++
++}  // namespace sglang
+--- /dev/null
++++ b/sglang/kernels/ops/attention/qsa_exact.py
+@@ -0,0 +1,36 @@
++"""Exact GPU selection for QSA's 512 compressed blocks."""
++import torch
++
++from sglang.kernels.jit.utils import (
++    cache_once,
++    is_arch_support_pdl,
++    load_jit,
++    make_cpp_args,
++)
++
++
++@cache_once
++def _module():
++    args = make_cpp_args(512, is_arch_support_pdl())
++    return load_jit(
++        "qsa_exact",
++        *args,
++        cuda_files=["elementwise/qsa_exact.cuh"],
++        cuda_wrappers=[("select_blocks", f"QSAExactKernel<{args}>::run")],
++    )
++
++
++def select_blocks(score, lengths, topk, row_starts=None):
++    """Valid FP32 interval per row, int32 GPU bounds as in fast_topk.
++
++    Select largest 512 (lower relative index wins ties), return the selected
++    relative indices in ascending index order, followed by -1. Short rows
++    require no scores. Both zeros tie. NaNs tie below negative infinity.
++    Warm up the module before CUDA graph capture.
++    """
++    if topk != 512:
++        raise ValueError("QSA exact selection requires k=512")
++    out = score.new_empty((score.shape[0], 512), dtype=torch.int32)
++    if score.shape[0]:
++        _module().select_blocks(score, row_starts, out, lengths)
++    return out
+--- a/sglang/srt/layers/attention/qsa/kernel.py
++++ b/sglang/srt/layers/attention/qsa/kernel.py
+@@ -61,11 +61,10 @@
+                 row_starts=starts,
+             )
+         if topk == 512:
+-            # Prefer the JIT kernel: it ships with the sglang python package,
+-            # so top-k 512 works regardless of the installed sgl_kernel version.
+-            from sglang.kernels.ops.attention.fast_topk import fast_topk
++            # Exact QSA selection with stable boundary ties and index-order output.
++            from sglang.kernels.ops.attention.qsa_exact import select_blocks
+ 
+-            return fast_topk(logits, lengths, topk=512, row_starts=starts)
++            return select_blocks(logits, lengths, topk=512, row_starts=starts)
+ 
+         from sgl_kernel import top_k as top_k_module
+ 
+--- a/sglang/srt/layers/attention/qsa/qsa_indexer.py
++++ b/sglang/srt/layers/attention/qsa/qsa_indexer.py
+@@ -534,9 +534,9 @@
+         sequence_lengths: torch.Tensor,
+         defer_expansion: bool = False,
+     ) -> torch.Tensor:
+-        # fast_topk (k = 512) writes 0..length-1 for rows that fit k without reading
++        # select_blocks (k = 512) writes 0..length-1 for rows that fit k without reading
+         # their scores, and never reads past a row's length.
+-        use_fast_topk = (
++        use_exact_topk = (
+             not _is_npu
+             and q.is_cuda
+             and self.block_topk == 512
+@@ -548,14 +548,14 @@
+             compressed_page_table,
+             compressed_lengths,
+             max_model_len,
+-            min_scored_len=self.block_topk if use_fast_topk else 0,
++            min_scored_len=self.block_topk if use_exact_topk else 0,
+         )
+-        if use_fast_topk:
++        if use_exact_topk:
+             # Decode rows start at zero, so compressed lengths double as row lengths;
+             # skip the generic zero-fill + subtract.
+-            from sglang.kernels.ops.attention.fast_topk import fast_topk
++            from sglang.kernels.ops.attention.qsa_exact import select_blocks
+ 
+-            block_indices = fast_topk(
++            block_indices = select_blocks(
+                 logits,
+                 compressed_lengths.to(torch.int32),
+                 topk=self.block_topk,

@@ -1,0 +1,5 @@
+**
+!Dockerfile
+!.dockerignore
+!serve.py
+!ds-c54.json

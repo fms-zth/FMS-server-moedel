@@ -1,0 +1,142 @@
+--- a/sglang/srt/layers/attention/qsa/sparse_attn.py
++++ b/sglang/srt/layers/attention/qsa/sparse_attn.py
+@@ -517,7 +517,7 @@
+ 
+ 
+ def sparse_gqa_paged_prefill_triton(
+-    q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
++    q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q, h20_prefill=False
+ ):
+     """Chunk-prefill sparse attention that reads K/V in place from the KV pool.
+ 
+@@ -561,6 +561,9 @@
+     )
+     block_m = max(16, triton.next_power_of_2(group_size))
+     block_n, warps, stages = _get_best_config(total_q)
++    # Keep the original tile and reduction order for every row count.
++    if h20_prefill and 65 <= total_q <= 1024 and (block_n, warps, stages) == (32, 4, 2):
++        stages = 3
+     _sparse_gqa_chunk_prefill[(max_q, num_entries * num_kv_heads)](
+         q,
+         k_cache,
+--- a/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
++++ b/sglang/srt/layers/attention/qwen_sparse_attn_backend.py
+@@ -1668,6 +1668,37 @@
+             )
+             return self._pad_extend_output(output, num_output_rows)
+ 
++        # H20 BF16 chunk prefill only. Reuse the per-batch slot map and
++        # device lengths instead of packing every prefix once per layer.
++        if (
++            save_kv_cache and self._kv_shard_pool is None
++            and q.dtype == torch.bfloat16 and q.shape[1:] == (16, 256)
++            and topk_indices.ndim == 2 and topk_indices.shape[1] == 2051
++            and num_valid_rows == sum(extend_lens) and num_valid_rows > 0
++            and "H20" in torch.cuda.get_device_name(q.device)
++        ):
++            meta = self._resolve_metadata(forward_batch)
++            cache = self.token_to_kv_pool.layer_router.read(layer.layer_id)
++            kc, vc = cache.key(), cache.value()
++            if (
++                kc.dtype == vc.dtype == q.dtype and kc.shape[1:] == (2, 256)
++                and meta.token_slot_table.shape[0] == len(extend_lens)
++                and meta.sequence_lengths.numel() == len(extend_lens)
++                and meta.token_slot_table.stride(-1) == 1
++            ):
++                if not getattr(self, "_logged_qsa_h20", False):
++                    logging.getLogger(__name__).warning(
++                        "QSA_H20_PAGED active q=%s indices=%s kv=%s",
++                        tuple(q.shape), tuple(topk_indices.shape), tuple(kc.shape)
++                    )
++                    self._logged_qsa_h20 = True
++                output = sparse_gqa_paged_prefill_triton(
++                    q.contiguous(), kc, vc, meta.token_slot_table, topk_indices,
++                    cu_seqlens_q, meta.sequence_lengths, layer.scaling,
++                    max_q=max(extend_lens), h20_prefill=True,
++                )
++                return self._pad_extend_output(output, num_output_rows)
++
+         # Current-chunk K/V has already been committed to the cache above.
+         pool = self.token_to_kv_pool
+         sequence_lens_tensor = torch.tensor(
+--- a/sglang/srt/managers/tokenizer_manager.py
++++ b/sglang/srt/managers/tokenizer_manager.py
+@@ -2621,6 +2621,7 @@
+             )
+ 
+             # Cache the common prefix for parallel sampling
++            family = {}
+             for i in range(batch_size):
+                 tmp_obj = copy.copy(objs[i])
+                 # Warmup borrows the samples' LoRA references; only samples release
+@@ -2637,11 +2638,26 @@
+                 tokenized_obj.rid = tmp_obj.regenerate_rid()
+                 tokenized_obj.sampling_params = copy.copy(tokenized_obj.sampling_params)
+                 tokenized_obj.sampling_params.max_new_tokens = 0
++                # Only the disposable parallel-sampling prefill copy, plain token requests.
++                original = tokenized_objs[i]
++                if (original.input_ids is not None and original.input_text is None
++                        and original.mm_inputs is None and original.input_embeds is None
++                        and original.token_type_ids is None and not original.return_logprob
++                        and original.session_id is None and original.routed_dp_rank is not None
++                        and original.sampling_params.max_new_tokens):
++                    page = self.server_args.resolved_dict().get("page_size")
++                    if page and page > 1:
++                        limit = (len(original.input_ids) - 1) // page * page
++                        if limit > 0:
++                            tokenized_obj.input_ids = original.input_ids[:limit]
+                 tokenized_obj.stream = False
+                 self._init_req_state(tmp_obj)
+                 request_states[tmp_obj.rid] = self.rid_to_state[tmp_obj.rid]
+                 await self._send_one_request(tokenized_obj)
+-                await self._wait_one_response(tmp_obj, request).__anext__()
++                result = await self._wait_one_response(tmp_obj, request).__anext__()
++                family[i] = tmp_obj.rid
++                meta = result["meta_info"]
++                logger.info("PARENT %s %s %s %s", tmp_obj.rid, meta.get("dp_rank"), meta.get("cached_tokens"), meta.get("prompt_tokens"))
+ 
+             # Retain initial states until all warmups succeed so errors can
+             # release their LoRA references. Sampling requests take ownership below.
+@@ -2668,6 +2684,7 @@
+                             copy.copy(item) for item in tokenized_obj.mm_inputs.mm_items
+                         ]
+                     tokenized_obj.rid = tmp_obj.regenerate_rid()
++                    logger.info("CHILD %s %s", family[i], tmp_obj.rid)
+                     self._init_req_state(tmp_obj)
+                     state = self.rid_to_state[tmp_obj.rid]
+                     request_states[tmp_obj.rid] = state
+--- a/sglang/kernels/jit/include/sgl_kernel/speculative/sampling.cuh
++++ b/sglang/kernels/jit/include/sgl_kernel/speculative/sampling.cuh
+@@ -134,10 +134,6 @@
+   DType u = coin * sum_relu_q_minus_p;
+ 
+   DType aggregate_relu_q_minus_p(0);
+-#ifndef USE_MUSA
+-  // Each thread's fallback candidate; FlashInfer reduces it only if the scan selects nothing.
+-  int last_valid_index = -1;
+-#endif
+   for (uint32_t i = 0; i < ceil_div(d, BLOCK_THREADS * VEC_SIZE); ++i) {
+     q_vec.fill(DType(0));
+     p_vec.fill(DType(0));
+@@ -155,21 +151,8 @@
+       relu_q_minus_p_vec[j] = max(q_vec[j] - p_vec[j], DType(0));
+     }
+ 
+-#ifdef USE_MUSA
+-    // The MUSA FlashInfer revision stores the fallback index in temp_storage.
+     DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM, DETERMINISTIC>(
+         i, d, [&](DType x) { return x > 0; }, u, relu_q_minus_p_vec, aggregate_relu_q_minus_p, &temp_storage);
+-#else
+-    DeviceSamplingFromProb<VEC_SIZE, BLOCK_THREADS, SCAN_ALGORITHM, REDUCE_ALGORITHM, DETERMINISTIC>(
+-        i,
+-        d,
+-        [&](DType x) { return x > 0; },
+-        u,
+-        relu_q_minus_p_vec,
+-        aggregate_relu_q_minus_p,
+-        last_valid_index,
+-        &temp_storage);
+-#endif
+     if (aggregate_relu_q_minus_p > u) {
+       break;
+     }

@@ -1,0 +1,120 @@
+--- a/overlay/src/sglang/kernels/ops/attention/dsv4/hcu_paged_mla_tensor.py
++++ b/overlay/src/sglang/kernels/ops/attention/dsv4/hcu_paged_mla_tensor.py
+@@ -15,7 +15,7 @@
+  page_size:tl.constexpr,page_bytes:tl.constexpr,extra_page_size:tl.constexpr,extra_page_bytes:tl.constexpr,
+  topk:tl.constexpr,extra_topk:tl.constexpr,sm_scale:tl.constexpr,
+  HAS_LENGTH:tl.constexpr,HAS_EXTRA:tl.constexpr,HAS_EXTRA_LENGTH:tl.constexpr,HAS_SINK:tl.constexpr,
+- BF16_CACHE:tl.constexpr,BF16_EXTRA:tl.constexpr,BT:tl.constexpr,BH:tl.constexpr,SPLITS:tl.constexpr):
++ BF16_CACHE:tl.constexpr,BF16_EXTRA:tl.constexpr,BT:tl.constexpr,BH:tl.constexpr,SPLITS:tl.constexpr,NARROW34:tl.constexpr=False):
+  row=tl.program_id(0);split=tl.program_id(1)
+  h=tl.program_id(2)*BH+tl.arange(0,BH);d=tl.arange(0,512);t=tl.arange(0,BT)
+  q=tl.load(Q+row*q_row+h[:,None]*q_head+d[None,:],mask=h[:,None]<heads,other=0)
+@@ -30,17 +30,28 @@
+   first=split*span;last=tl.minimum(length,first+span)
+   for start in range(first,last,BT):
+    pos=start+t;idx=tl.load(ip+pos,mask=pos<length,other=-1);valid=(pos<length)&(idx>=0)
+-   safe=tl.where(valid,idx,0).to(tl.int64);pg=safe//ps;offset=safe%ps
++   if NARROW34:
++    safe=tl.where(valid,idx,0).to(tl.int32);pg=(safe//ps).to(tl.int64);offset=safe%ps
++   else:
++    safe=tl.where(valid,idx,0).to(tl.int64);pg=safe//ps;offset=safe%ps
+    if bf_mode:
+     address=(pg*pb//2+offset*512)[:,None]+d[None,:]
+     kv=tl.load(bf+address,mask=valid[:,None],other=0.)
+    else:
+     base=pg*pb+offset*576;nm=valid[:,None]&(d[None,:]<448)
+     nope=tl.load(fp8+base[:,None]+d[None,:],mask=nm,other=0.).to(tl.float32)
+-    sa=pg[:,None]*pb+ps*576+offset[:,None]*8+d[None,:]//64
+-    sf=tl.load(u8+sa,mask=nm,other=127).to(tl.uint32)
+-    scale_bits=tl.where(sf>0,sf<<23,0x00400000).to(tl.uint32)
+-    nope=nope*scale_bits.to(tl.float32,bitcast=True)
++    if NARROW34:
++     g=tl.arange(0,8)
++     sa=pg[:,None]*pb+ps*576+offset[:,None]*8+g[None,:]
++     sf=tl.load(u8+sa,mask=valid[:,None]&(g[None,:]<7),other=127).to(tl.uint32)
++     scale_bits=tl.where(sf>0,sf<<23,0x00400000).to(tl.uint32)
++     scales=scale_bits.to(tl.float32,bitcast=True)
++     nope=tl.reshape(tl.reshape(nope,(BT,8,64))*scales[:,:,None],(BT,512))
++    else:
++     sa=pg[:,None]*pb+ps*576+offset[:,None]*8+d[None,:]//64
++     sf=tl.load(u8+sa,mask=nm,other=127).to(tl.uint32)
++     scale_bits=tl.where(sf>0,sf<<23,0x00400000).to(tl.uint32)
++     nope=nope*scale_bits.to(tl.float32,bitcast=True)
+     ra=base[:,None]//2+224+(d[None,:]-448)
+     rope=tl.load(bf+ra,mask=valid[:,None]&(d[None,:]>=448),other=0.).to(tl.float32)
+     kv=tl.where(d[None,:]<448,nope,rope).to(tl.bfloat16)
+@@ -92,6 +103,28 @@
+     tl.store(Y+pos[:,None]*512+d[None,:],kv)
+ 
+ @triton.jit
++def _unpack_swa34(X8,XU,X16,P,Y,PS:tl.constexpr,PB:tl.constexpr,B:tl.constexpr):
++    tile=tl.program_id(0)
++    pg=tile//(PS//B)
++    if tl.load(P+pg)==0:
++        return
++    pos=tile*B+tl.arange(0,B)
++    page=(pos//PS).to(tl.int64)
++    off=pos%PS
++    d=tl.arange(0,512)
++    base=page*PB+off*576
++    nm=d[None,:]<448
++    raw=tl.load(X8+base[:,None]+d[None,:],mask=nm,other=0.).to(tl.float32)
++    sa=page[:,None]*PB+PS*576+off[:,None]*8+d[None,:]//64
++    sf=tl.load(XU+sa,mask=nm,other=127).to(tl.uint32)
++    bits=tl.where(sf>0,sf<<23,0x00400000).to(tl.uint32)
++    nope=raw*bits.to(tl.float32,bitcast=True)
++    ra=base[:,None]//2+224+(d[None,:]-448)
++    rope=tl.load(X16+ra,mask=d[None,:]>=448,other=0.).to(tl.float32)
++    kv=tl.where(nm,nope,rope).to(tl.bfloat16)
++    tl.store(Y+pos[:,None]*512+d[None,:],kv)
++
++@triton.jit
+ def _map(I,M,R,size,pages,PS:tl.constexpr,B:tl.constexpr):
+     loc=tl.program_id(0)*B+tl.arange(0,B)
+     idx=tl.load(I+loc,mask=loc<size,other=-1)
+@@ -123,6 +156,15 @@
+     # Apply only to the 128-wide SWA page lists measured on BW1101.
+     if idx.ndim==2 and idx.shape[1]==128 and ps==256 and n>=128*1024 and pages<=1024:
+         _swa_mark28[(triton.cdiv(n,512),)](idx,active,n,pages,ps,512,num_warps=4)
++        if 0<pages<=512 and cache.stride(0)>=ps*584 and not torch.cuda.is_current_stream_capturing():
++            # BF16 scratch is capped at 128 MiB. Sparse and padded indices are preserved.
++            dst=torch.empty((pages,ps,1,512),dtype=torch.bfloat16,device=cache.device)
++            raw=cache.as_strided((pages*cache.stride(0),),(1,)).view(torch.uint8)
++            _unpack_swa34[(pages*ps//8,)](raw.view(torch.float8_e4m3fn),raw,raw.view(torch.bfloat16),active,dst,ps,cache.stride(0),8,num_warps=4)
++            if not globals().get('_swa34_seen',False):
++                os.write(2,('C66 direct SWA pid=%d rows=%d pages=%d ps=%d bytes=%d\n'%(os.getpid(),idx.shape[0],pages,ps,dst.numel()*2)).encode())
++                globals()['_swa34_seen']=True
++            return dst,idx
+         if not globals().get('_mark_logged28',False):
+             os.write(2,('C53 swa pid=%d rows=%d w=128 pages=%d ps=256\n'%(os.getpid(),idx.shape[0],pages)).encode())
+             globals()['_mark_logged28']=True
+@@ -233,10 +275,28 @@
+  if os.environ.get("SGLANG_HCU_MLA_RUNTIME_WIDTH", "0") == "1":
+      from .hcu_mla_runtime_width import _paged_mla_tensor_runtime
+      kernel=_paged_mla_tensor_runtime
++ # Page base remains 64-bit. All valid slot IDs fit signed int32 by construction.
++ original34=kernel
++ packed34=(use_tile and 24<=n<128 and splits==2
++    and k_cache.dtype==_FP8 and extra.dtype==_FP8
++    and k_cache.shape[-1]==584 and extra.shape[-1]==584
++    and k_cache.shape[1]==256 and extra.shape[1] in (128,256)
++    and idx.shape[1]==128 and eidx.shape[1]==512 and os.environ.get("SGLANG_HCU_TENSOR_MLA_BT","16")=="16"
++    and k_cache.shape[0]*k_cache.shape[1]<2**31 and extra.shape[0]*extra.shape[1]<2**31)
++ if packed34 and not torch.cuda.is_current_stream_capturing():
++    seen34=globals().setdefault('_packed34_logged',set())
++    sig34=(n,extra.shape[1],str(idx.dtype),str(eidx.dtype))
++    if sig34 not in seen34 and len(seen34)<40:
++        seen34.add(sig34)
++        os.write(2,('C66 packed pid=%d rows=%d eps=%d types=%s,%s\n'%(os.getpid(),*sig34)).encode())
++ if packed34:
++    # Specialize only the bounded 128+512 FP8 call. All other widths retain the stock dispatch.
++    kernel=_paged_mla_tensor
++ opts34={'NARROW34': True} if packed34 else {}
+  kernel[(n,splits,triton.cdiv(h,bh))](q3,k8,kb,k16,idx,lengths,e8,eb,e16,eidx,elens,attn_sink if attn_sink is not None else lse,partial,plse,
+  q_row=q3.stride(0),q_head=q3.stride(1),o_row=partial.stride(0),i_row=idx.stride(0),ei_row=eidx.stride(0),heads=h,
+  page_size=k_cache.shape[1],page_bytes=k_cache.stride(0)*k_cache.element_size(),extra_page_size=extra.shape[1],extra_page_bytes=extra.stride(0)*extra.element_size(),topk=idx.shape[1],extra_topk=eidx.shape[1],sm_scale=softmax_scale if softmax_scale is not None else d**-.5,
+  HAS_LENGTH=topk_length is not None,HAS_EXTRA=has_extra,HAS_EXTRA_LENGTH=has_extra and extra_topk_length is not None,HAS_SINK=attn_sink is not None and splits==1,
+- BF16_CACHE=k_cache.dtype==torch.bfloat16,BF16_EXTRA=extra.dtype==torch.bfloat16,BT=int(os.environ.get("SGLANG_HCU_TENSOR_MLA_BT", str(tuned.get("block", 16)))),BH=bh,SPLITS=splits,num_warps=8 if use_tile else int(os.environ.get("SGLANG_HCU_TENSOR_MLA_WARPS", str(tuned.get("warps", 8 if n<12 and h<32 and not strict else 4)))),num_stages=3 if use_tile and n>=1024 and k_cache.dtype==torch.bfloat16 and extra.dtype==torch.bfloat16 else 1)
++ BF16_CACHE=k_cache.dtype==torch.bfloat16,BF16_EXTRA=extra.dtype==torch.bfloat16,BT=int(os.environ.get("SGLANG_HCU_TENSOR_MLA_BT", str(tuned.get("block", 16)))),BH=bh,SPLITS=splits,num_warps=8 if use_tile else int(os.environ.get("SGLANG_HCU_TENSOR_MLA_WARPS", str(tuned.get("warps", 8 if n<12 and h<32 and not strict else 4)))),num_stages=3 if use_tile and n>=1024 and k_cache.dtype==torch.bfloat16 and extra.dtype==torch.bfloat16 else 1,**opts34)
+  if splits>1:_combine_splits[(n,h)](partial,plse,attn_sink if attn_sink is not None else lse,out,lse,HEADS=h,SPLITS=splits,HAS_SINK=attn_sink is not None,O_ROW=out.stride(0),num_warps=4)
+  return out.as_strided((b,s,h,512),(s*out.stride(0),out.stride(0),512,1)),lse.reshape(b,s,h).transpose(1,2)

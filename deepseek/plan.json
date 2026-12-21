@@ -1,0 +1,79 @@
+[
+  {
+    "id": "W1",
+    "role": "warmup",
+    "input_tokens": 4096,
+    "output_tokens": 128,
+    "num_questions": 8,
+    "n": 8,
+    "temperature": 0.8,
+    "top_p": 0.95,
+    "ignore_eos": true
+  },
+  {
+    "id": "W2",
+    "role": "warmup",
+    "input_tokens": 65536,
+    "output_tokens": 128,
+    "num_questions": 8,
+    "n": 8,
+    "temperature": 0.8,
+    "top_p": 0.95,
+    "ignore_eos": true
+  },
+  {
+    "id": "W3",
+    "role": "warmup",
+    "input_tokens": 131072,
+    "output_tokens": 128,
+    "num_questions": 16,
+    "n": 8,
+    "temperature": 0.8,
+    "top_p": 0.95,
+    "ignore_eos": true
+  },
+  {
+    "id": "P1",
+    "role": "formal",
+    "input_tokens": 64512,
+    "output_tokens": 1024,
+    "num_questions": 8,
+    "n": 8,
+    "temperature": 0.8,
+    "top_p": 0.95,
+    "ignore_eos": true
+  },
+  {
+    "id": "P2",
+    "role": "formal",
+    "input_tokens": 64512,
+    "output_tokens": 1024,
+    "num_questions": 16,
+    "n": 8,
+    "temperature": 0.8,
+    "top_p": 0.95,
+    "ignore_eos": true
+  },
+  {
+    "id": "P3",
+    "role": "formal",
+    "input_tokens": 130048,
+    "output_tokens": 1024,
+    "num_questions": 8,
+    "n": 8,
+    "temperature": 0.8,
+    "top_p": 0.95,
+    "ignore_eos": true
+  },
+  {
+    "id": "P4",
+    "role": "formal",
+    "input_tokens": 130048,
+    "output_tokens": 1024,
+    "num_questions": 16,
+    "n": 8,
+    "temperature": 0.8,
+    "top_p": 0.95,
+    "ignore_eos": true
+  }
+]

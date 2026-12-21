@@ -1,0 +1,124 @@
+--- a/overlay/src/sglang/srt/managers/data_parallel_controller.py
++++ b/overlay/src/sglang/srt/managers/data_parallel_controller.py
+@@ -748,6 +748,16 @@
+     def maybe_external_dp_rank_routing(self, req: Req):
+         if req.routed_dp_rank is not None:
+             rank = req.routed_dp_rank
++            if getattr(req, "parallel_sample_affinity", False) and (
++                not 0 <= rank < len(self.workers)
++                or rank not in self._active_workers
++                or self.workers[rank] is None
++                or not self.status[rank]
++            ):
++                # Elastic membership may change after the warmup.
++                req.routed_dp_rank = None
++                req.parallel_sample_affinity = False
++                return False
+             if (
+                 rank < 0
+                 or rank >= len(self.workers)
+@@ -772,6 +782,10 @@
+             slot = active[self.round_robin_counter % len(active)]
+             self.round_robin_counter = (self.round_robin_counter + 1) % len(active)
+             if self.status[slot]:
++                # Private C25 compatibility: report only the already-selected
++                # warmup worker to the existing long-prefix admission gate.
++                if getattr(req, "parallel_sample_affinity", False):
++                    req.routed_dp_rank = slot
+                 logger.debug(f"Choose worker {slot}")
+                 sock_send(self.workers[slot], req)
+                 return
+--- a/overlay/src/sglang/srt/managers/io_struct.py
++++ b/overlay/src/sglang/srt/managers/io_struct.py
+@@ -1153,6 +1153,8 @@
+     # Shape of output_token_sampling_logprobs for each output token. This is a
+     # defaulted tail field so older IPC senders decode as selected mode.
+     sampling_logprobs_mode: SamplingLogprobsMode = "selected"
++    # Internal only, append to the positional IPC schema.
++    parallel_sample_affinity: bool = False
+ 
+     def wrap_pickle_fields(self):
+         self.time_stats = wrap_as_pickle(self.time_stats)
+--- a/overlay/src/sglang/srt/managers/tokenizer_manager.py
++++ b/overlay/src/sglang/srt/managers/tokenizer_manager.py
+@@ -2129,42 +2129,6 @@
+                 *(self._tokenize_one_request(obj) for obj in objs)
+             )
+ 
+-            # BW1101 overlay: transparent prefix-affinity routing for n>1.
+-            # When the client did not set routed_dp_rank, pin all branches (and the
+-            # internal prefix warmup) of the same prompt tokens to one attention-DP
+-            # rank, while distinct prompts are spread round-robin over the ranks.
+-            if getattr(obj, "routed_dp_rank", None) is None:
+-                try:
+-                    _n_ranks = int(getattr(self, "elastic_worker_count", 1) or 1)
+-                    _aff = getattr(self, "_opt_prefix_affinity", None)
+-                    if _aff is None:
+-                        _aff = {"map": {}, "order": [], "next": 0, "max": 4096}
+-                        self._opt_prefix_affinity = _aff
+-                    if _n_ranks > 1:
+-                        import hashlib as _hashlib
+-                        for _tobj in tokenized_objs:
+-                            if getattr(_tobj, "routed_dp_rank", None) is not None:
+-                                continue
+-                            _ids = getattr(_tobj, "input_ids", None)
+-                            if _ids is None:
+-                                continue
+-                            try:
+-                                _h = _hashlib.sha256(_ids.tobytes()).hexdigest()
+-                            except Exception:
+-                                _h = _hashlib.sha256(repr(list(_ids)[:4096]).encode()).hexdigest()
+-                            _rank = _aff["map"].get(_h)
+-                            if _rank is None:
+-                                _rank = _aff["next"] % _n_ranks
+-                                _aff["next"] = (_aff["next"] + 1) % _n_ranks
+-                                _aff["map"][_h] = _rank
+-                                _aff["order"].append(_h)
+-                                if len(_aff["order"]) > _aff["max"]:
+-                                    _old = _aff["order"].pop(0)
+-                                    _aff["map"].pop(_old, None)
+-                            _tobj.routed_dp_rank = _rank
+-                except Exception:
+-                    pass
+-
+             # Cache the common prefix for parallel sampling
+             for i in range(batch_size):
+                 tmp_obj = copy.copy(objs[i])
+@@ -2182,11 +2146,24 @@
+                 tokenized_obj.rid = tmp_obj.regenerate_rid()
+                 tokenized_obj.sampling_params = copy.copy(tokenized_obj.sampling_params)
+                 tokenized_obj.sampling_params.max_new_tokens = 0
++                auto_route = (
++                    isinstance(tokenized_obj, TokenizedGenerateReqInput)
++                    and tokenized_obj.routed_dp_rank is None
++                    and self.elastic_worker_count > 1
++                )
++                if auto_route:
++                    tokenized_obj.parallel_sample_affinity = True
+                 tokenized_obj.stream = False
+                 self._init_req_state(tmp_obj)
+                 request_states[tmp_obj.rid] = self.rid_to_state[tmp_obj.rid]
+                 await self._send_one_request(tokenized_obj)
+-                await self._wait_one_response(tmp_obj, request).__anext__()
++                prefix_result = await self._wait_one_response(tmp_obj, request).__anext__()
++                if auto_route:
++                    rank = _parallel_sample_rank(prefix_result, self.elastic_worker_count)
++                    if rank is not None:
++                        # Later copies inherit only their own prefix's worker.
++                        tokenized_objs[i].routed_dp_rank = rank
++                        tokenized_objs[i].parallel_sample_affinity = True
+ 
+             # Retain initial states until all warmups succeed so errors can
+             # release their LoRA references. Sampling requests take ownership below.
+@@ -4173,3 +4150,11 @@
+             req.http_worker_ipc = ipc_name
+     elif isinstance(obj, BaseBatchReq):
+         obj.http_worker_ipcs = [ipc_name] * len(obj.rids)
++
++def _parallel_sample_rank(result, worker_count):
++    """A completed warmup gives a routing hint, never an explicit client pin."""
++    meta = result.get("meta_info") if isinstance(result, dict) else None
++    rank = meta.get("dp_rank") if isinstance(meta, dict) else None
++    if type(rank) is int and 0 <= rank < worker_count:
++        return rank
++    return None

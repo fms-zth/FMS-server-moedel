@@ -1,0 +1,3 @@
+config,case,round,status,submitted,observed_peak,valid,tokens,seconds,tps,ttft_s,tpot_ms
+tp2dp4_chunk8192,P1,1,jit_failed,64,,0,0,,,,
+runs/20261218_tp2dp4_chunk8192_fi071,P1,1,single_batch,64,63,64,65536,54.13628239557147,1210.5744447158615,27.791843881481327,22.612831509104936

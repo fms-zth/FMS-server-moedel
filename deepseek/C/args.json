@@ -1,0 +1,12 @@
+[
+  "--host",
+  "127.0.0.1",
+  "--chunked-prefill-size",
+  "4096",
+  "--max-running-requests",
+  "256",
+  "--cuda-graph-max-bs-decode",
+  "32",
+  "--schedule-conservativeness",
+  "0.3"
+]
