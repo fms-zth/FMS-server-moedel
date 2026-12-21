@@ -2,7 +2,13 @@
 
 [部署总览](../README.md) · [DeepSeek](../deepseek/README.md) · [Qwen3.8](../qwen38/README.md) · [Qwen4](../qwen4/README.md)
 
-截至 2026-12-21，未发布成品镜像。这里提供经过离线测试的构建和启动脚本。未运行 Docker 构建、整镜像拉取、GPU 推理或推送。只有 Qwen3.8 找到与部署摘要一致的公开上游镜像。其余底座、优化文件及量化权重需持有授权的使用者提供。
+## 已发布的 Qwen3.8 独立优化包
+
+[Docker Hub 标签](https://hub.docker.com/r/fengmisong/fms-qwen38-flash-next/tags?name=f67-v2-addon-b638984-d1906385e808) · [权重](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/tree/812d96e10a0dd82b69d749e68693698cf6c36daa) · [部署、检查与停止](q38-f67-addon/README.md)
+
+仓库根目录执行 `python3 images/q38-f67-addon/deploy.py /absolute/path/to/model --pull --start`，替换模型路径。先做离线预检可在两个固定摘要均已缓存时将 `--pull --start` 换成 `--check`。脚本从上游获取固定 SGLang 底座，独立包不带权重、底座或推理入口。无需执行下方本地构建。独立包会在装配时加上修改和归属声明，使用自己的 runtime.sha256，不能与下方手动挂载模式的 15 文件摘要混用。
+
+下方三条线的完整推理镜像只提供本地构建与离线测试方案，未公开推送。只有 Qwen3.8 核实了与历史部署一致的公开上游底座。其余底座、厂商适配和量化权重需自行取得授权。
 
 ## 镜像来源和外置权重
 
@@ -16,7 +22,7 @@
 
 [Hub 标签 API](https://hub.docker.com/v2/repositories/lmsysorg/sglang/tags/v1.0.0-cu130) 和 Docker CLI 均核对过 Qwen3.8 的 OCI 索引。下方 BASE38 固定索引，amd64 清单为 `sha256:e48aa4d5616bcd0c6e817a91625b0664148b389be8d542fc987021ac8a0a2475`，配置为 `sha256:e21b633654406e021e6c9af832ccd5a6b2b07ea083f2b1b1e11c3a59ccbf1b4d`。压缩层共 16,159,871,291 字节。公开可读不代表可以重新分发全部层。[SGLang 代码许可](https://github.com/sgl-project/sglang/blob/main/LICENSE)不能覆盖第三方二进制、驱动、厂商组件或自研补丁。
 
-## 构建与检查
+## 可选的完整镜像本地构建与检查
 
 在本目录执行，宿主 Python ≥ 3.10。先检查可用磁盘、内存和 GPU 归属。以下命令不启动服务。
 

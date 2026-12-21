@@ -1,6 +1,20 @@
 # 八卡 SGLang 部署与性能实测
 
-按负载选配置。以下是 2026 年 12 月独立机器上的历史结果，时间按北京时间。吞吐统一写明口径，不能跨表排名。
+## Qwen3.8-Flash-Next 一键部署
+
+[Docker Hub · F67 v2 独立优化包](https://hub.docker.com/r/fengmisong/fms-qwen38-flash-next/tags?name=f67-v2-addon-b638984-d1906385e808) · [固定权重](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/tree/812d96e10a0dd82b69d749e68693698cf6c36daa) · [拉取摘要、预检与停止](images/q38-f67-addon/README.md)
+
+准备 Linux amd64、Python 3.10+、Git、本机 Docker Engine、NVIDIA Container Toolkit 和独占的 8 张 H20。将路径换成完整本地权重目录，在仓库根目录运行。脚本按摘要从 Docker Hub 拉取公开优化包和 lmsysorg 的 SGLang 底座，装配后只读挂载权重和优化文件。优化包只有文本，不能单独推理。底座本地约 56 GB，另留模型和 JIT 缓存空间。HiCache 历史占用约 416 GB 主机内存，另需系统和进程余量。
+
+```sh
+python3 images/q38-f67-addon/deploy.py /absolute/path/to/model --pull --start
+```
+
+两个镜像已按摘要缓存时，可先运行 `python3 images/q38-f67-addon/deploy.py /absolute/path/to/model --check`，无需 GPU。启动后另开终端执行 `curl -fsS http://127.0.0.1:30000/health`。只用本次启动终端打印的 `Stop this instance` 命令停止对应容器。下表是历史部署实测，发布包仅完成 CPU 装配和预检。
+
+## 按负载选配置
+
+以下是 2026 年 12 月独立机器上的历史结果，时间按北京时间。吞吐统一写明口径，不能跨表排名。
 
 |模型与复现入口|硬件|先试哪个配置|关键证据|
 |---|---|---|---|
@@ -8,9 +22,9 @@
 |[Qwen3.8-Flash-Next](qwen38/README.md)|8 × H20，节点一|原版 B2 对照，F67 v2 为历史上线版|[A2 固定回放](qwen38/a2.csv) F64 122.33、F67 122.96 组/h，未证实稳定提速|
 |[Qwen4-35B-A3B](qwen4/README.md)|8 × H20，节点二|B 作为常驻对照，v11 修复掩码选块|[同配置交叉复测](qwen4/comparison.csv)恢复 B 2868.15、v11 2861.50 输出 tok/s，差 −0.23%|
 
-## 复现顺序
+## 手动复现与其他模型
 
-1. 看[镜像、权重、依赖和许可来源](images/README.md)。两台 H20 每卡 97871 MiB，驱动 580.126.09。仅 Qwen3.8 有与现场匹配的公开上游镜像。仓库提供未构建的轻量启动层，未公开推送自制镜像。DeepSeek 需另备转换权重，两款 Qwen 仅核对配置与分片索引。指纹见 [serve.py](images/serve.py)。
+1. 看[镜像、权重、依赖和许可来源](images/README.md)。两台 H20 每卡 97871 MiB，驱动 580.126.09。仅 Qwen3.8 有与现场匹配的公开上游镜像。已发布 F67 v2 独立优化包。其余完整推理镜像仅提供本地构建方案。DeepSeek 需另备转换权重，两款 Qwen 仅核对配置与分片索引。指纹见 [serve.py](images/serve.py)。
 2. 选择一个模型页，准备独立 Linux 八卡环境。`launch.py` 用于已配好依赖的容器内，`images/run.py` 是另一条 Docker 挂载路径。先核对源码版本，在**独立完整副本**应用补丁，保留原版和独立 JIT 缓存。只有差异文件不足以充当 Python 包。用 `python3 -c 'import sglang; print(sglang.__file__)'` 核对导入位置。不要混装两个模型的同名补丁。
 3. 从仓库根目录执行。以下命令只做离线检查或预览。服务端沿用相应运行时，压测客户端另用 Python 3.12 虚拟环境。
 

@@ -1,0 +1,9 @@
+FMS Qwen3.8 Flash Next F67 v2 patch bundle. Data only.
+FMS changes for C54 request routing, F64 operators and F67 masked selection.
+Patch context from SGLang, copyright the SGLang authors and contributors.
+https://github.com/sgl-project/sglang/tree/168f85b3a1d85935da845cef2dd7fdd777329db1
+Apache License 2.0 for SGLang sources (LICENSE.sglang). Retain source notices.
+FMS patch and hook sources at FMS-server-moedel b6389845cdf5d5e4285ee3a0b8e15e92fb286643.
+No model, SGLang image, NVIDIA runtime or compiled library is supplied.
+Obtain these separately under their respective terms. No third-party
+license is granted by this notice.

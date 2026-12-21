@@ -4,7 +4,13 @@
 
 2026-12-17 至 19，节点一。上游 lmsysorg/sglang:v1.0.0-cu130，SGLang 1.0.0 源码 168f85b3a1d85935da845cef2dd7fdd777329db1，BF16、上下文 262144、NEXTN 3 步、草稿 4。F64 为 HiCache 上线对照，F67 v2 在 12 月 18 日隔离验收后于 19 日上线。12 月 21 日入口已经指向后续工具流版本。本页记录历史版本。
 
-## 复现
+## 使用已发布的 F67 v2
+
+[Docker Hub 标签](https://hub.docker.com/r/fengmisong/fms-qwen38-flash-next/tags?name=f67-v2-addon-b638984-d1906385e808) · [固定权重](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/tree/812d96e10a0dd82b69d749e68693698cf6c36daa) · [依赖、摘要与停止命令](../images/q38-f67-addon/README.md)
+
+在仓库根目录执行 `python3 images/q38-f67-addon/deploy.py /absolute/path/to/model --pull --start`。替换模型目录，确保 8 张 H20 空闲。两个固定摘要已缓存时，`python3 images/q38-f67-addon/deploy.py /absolute/path/to/model --check` 只做预检。公开包只含文本增量，自动配合官方 SGLang 底座，权重只读挂载。无需再手工应用下方补丁。此包对应历史 F67 v2，未重新做 GPU 吞吐或精度测试。
+
+## 可选的源码复现
 
 从仓库根目录执行。`TREE38` 为与上述版本一致的、含 sglang/ 的独立完整 Python 源码副本。A1 与 B2 使用未修改的环境。B2 为 TP8、注意力 DP8、EP8，DeepEP auto、DeepGEMM，分块 8192、运行上限 128、每 Rank 解码图 16，静态显存比 0.82。A1 为 TP8 对照。
 
