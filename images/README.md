@@ -1,4 +1,6 @@
-# 三条推理部署的镜像与启动说明
+# 推理部署的镜像与启动说明
+
+[海光 BW1100 八卡独立镜像、实测与部署](q38-bw1100-addon/README.md)（实测 BW1101，tile_tools v1）
 
 [部署总览](../README.md) · [DeepSeek](../deepseek/README.md) · [Qwen3.8](../qwen38/README.md) · [Qwen4](../qwen4/README.md)
 

@@ -1,0 +1,400 @@
+{
+  "sglang/srt/entrypoints/anthropic/protocol.py": [
+    "ca5ee76a2f4fa02fbeb4f2bd43cab2914a36137a0f0c622aeefed81cef16b2dd",
+    "e0ec83fecb9b71cf0cc8f65201c5aedb7ea30d91b4c60883774be62f2e7453fd",
+    [
+      [
+        252,
+        252,
+        "    disable_parallel_tool_use: bool = False\n"
+      ]
+    ]
+  ],
+  "sglang/srt/entrypoints/anthropic/serving.py": [
+    "8d58e59b39df0254068392d0fc5e34c899dd0a1fec493b5c95b99a703181ae85",
+    "db6fa76c8918166a00c79f237e67475d811fd03f8905feceb1f8c2b8c5f91420",
+    [
+      [
+        697,
+        697,
+        "            if anthropic_request.tool_choice.disable_parallel_tool_use:\n                chat_request.parallel_tool_calls = False\n"
+      ],
+      [
+        852,
+        852,
+        "        is_qwen_coder = (\n            getattr(self.openai_serving_chat, \"tool_call_parser\", None) == \"qwen3_coder\"\n        )\n        pending_space: list[str] = []\n"
+      ],
+      [
+        907,
+        907,
+        "            # A separator belongs after the argument deltas, including on\n            # error or end of stream. Never guess a missing JSON delimiter.\n            if pending_space:\n                events.extend(\n                    [\n                        ContentBlockStartEvent(\n                            index=content_block_index, content_block=TextBlock(text=\"\")\n                        ),\n                        ContentBlockDeltaEvent(\n                            index=content_block_index,\n                            delta=TextDelta(text=\"\".join(pending_space)),\n                        ),\n                        ContentBlockStopEvent(index=content_block_index),\n                    ]\n                )\n                content_block_index += 1\n                pending_space.clear()\n"
+      ],
+      [
+        1244,
+        1244,
+        "                # A batched upstream can emit a separator before the last\n                # argument delta. Keep the tool open until the next block.\n                text = delta.content\n                if is_qwen_coder and content_block_type == \"tool_use\" and text.isspace():\n                    pending_space.append(text)\n                    continue\n                if pending_space:\n                    text = \"\".join(pending_space) + text\n                    pending_space.clear()\n"
+      ],
+      [
+        1253,
+        1254,
+        "                        delta=TextDelta(text=text),\n"
+      ]
+    ]
+  ],
+  "sglang/srt/entrypoints/openai/serving_chat.py": [
+    "2c45c43706fd6446fb1fe99dd3a376112c72b684bf0b7449fdfb4588351ad683",
+    "72da007f2393098ee2644f96cbd80aaa41b96413b5780c8ab1a6d9792cd2425c",
+    [
+      [
+        1976,
+        1976,
+        "                if (\n                    self.tool_call_parser == \"qwen3_coder\"\n                    and not request.parallel_tool_calls\n                    and len(tool_calls or []) > 1\n                ):\n                    return self.create_error_response(\n                        \"Model violated single-tool mode\",\n                        err_type=\"InternalServerError\",\n                        status_code=500,\n                    )\n\n"
+      ],
+      [
+        2611,
+        2612,
+        ""
+      ],
+      [
+        2614,
+        2615,
+        "            segments = [(result.normal_text, result.calls)]\n        elif self.tool_call_parser == \"qwen3_coder\":\n            segments = parser.parse_stream_segments(delta)\n            if flush:\n                segments.append(parser.parse_stream_end())\n"
+      ],
+      [
+        2621,
+        2621,
+        "            segments = [(normal_text, calls)]\n"
+      ],
+      [
+        2622,
+        2624,
+        "        def emit(message: DeltaMessage) -> str:\n"
+      ],
+      [
+        2625,
+        2628,
+        "                index=index, delta=message, finish_reason=None\n"
+      ],
+      [
+        2648,
+        2649,
+        "            return f\"data: {chunk.model_dump_json()}\\n\\n\"\n"
+      ],
+      [
+        2650,
+        2651,
+        ""
+      ],
+      [
+        2652,
+        2661,
+        "        for normal_text, calls in segments:\n            if normal_text:\n                yield emit(DeltaMessage(content=normal_text))\n            for call_item in calls:\n                if (\n                    self.tool_call_parser == \"qwen3_coder\"\n                    and not request.parallel_tool_calls\n                    and call_item.tool_index > 0\n                ):\n                    raise ValueError(\"Model violated single-tool mode\")\n                has_tool_calls[index] = True\n                # Only the first delta for each call carries an ID and a name.\n                tool_call_id = (\n                    self._process_tool_call_id(call_item, history_tool_calls_cnt)\n                    if call_item.name\n                    else None\n"
+      ],
+      [
+        2662,
+        2699,
+        "                tool_call = ToolCall(\n                    id=tool_call_id,\n                    index=call_item.tool_index,\n                    function=FunctionResponse(\n                        name=call_item.name or None, arguments=call_item.parameters\n                    ),\n"
+      ],
+      [
+        2700,
+        2702,
+        "                yield emit(DeltaMessage(tool_calls=[tool_call]))\n"
+      ]
+    ]
+  ],
+  "sglang/srt/function_call/function_call_parser.py": [
+    "81e1bcb0c298e3fe28a0c86bec9bd61048c35d59eaf7ed876739ad30a0064fb7",
+    "15d557018cedb152a8ddaeed2302a945e75a260825962c3a01875873f095fe6c",
+    [
+      [
+        115,
+        115,
+        "        self._qwen3_coder = tool_call_parser == \"qwen3_coder\"\n"
+      ],
+      [
+        180,
+        180,
+        "\n    def parse_stream_segments(\n        self, chunk_text: str\n    ) -> List[Tuple[str, list[ToolCallItem]]]:\n        \"\"\"Return segments in wire order, retaining the legacy single-chunk API.\"\"\"\n        if not self._qwen3_coder or not self.tools:\n            return [self.parse_stream_chunk(chunk_text)]\n        return [\n            (part.normal_text, part.calls)\n            for part in self.detector.parse_streaming_segments(chunk_text, self.tools)\n        ]\n"
+      ],
+      [
+        277,
+        277,
+        "        # Native Qwen auto normally runs without a grammar. A caller explicitly\n        # limiting parallelism needs a bound even when no tool is marked strict.\n        single_qwen = self._qwen3_coder and not parallel_tool_calls and bool(self.tools)\n"
+      ],
+      [
+        278,
+        279,
+        "            single_qwen\n            or any(tool.function.strict for tool in self.tools)\n"
+      ],
+      [
+        314,
+        314,
+        "                if single_qwen:\n                    if structural_tag is None:\n                        raise ValueError(\"Qwen single-call grammar is unavailable\")\n                    # Change only a request-local copy. The optional reasoning\n                    # prefix stays intact. A named tool already has one tag.\n                    structural_tag = structural_tag.model_copy(deep=True)\n                    suffix = structural_tag.format\n                    if suffix.type == \"sequence\":\n                        suffix = suffix.elements[-1]\n                    if suffix.type in (\"triggered_tags\", \"tags_with_separator\"):\n                        suffix.stop_after_first = True\n                    elif suffix.type != \"tag\":\n                        raise ValueError(f\"Unexpected Qwen tool format: {suffix.type}\")\n"
+      ],
+      [
+        343,
+        343,
+        "            if single_qwen:\n                raise ValueError(\"Cannot enforce Qwen single-tool mode\") from e\n"
+      ]
+    ]
+  ],
+  "sglang/srt/function_call/qwen3_coder_detector.py": [
+    "adf38ad60548b75559e3e6b8b7b5bd20c8da29984d9b4643623cb874b263af22",
+    "a99615ccf383bfa804de626e95ea41483fb1f6cfdc3d2bb9539ac05348e0821f",
+    [
+      [
+        246,
+        249,
+        "        \"\"\"Keep the merged API for clients not consuming ordered segments.\"\"\"\n        parts = self.parse_streaming_segments(new_text, tools)\n        if len(parts) == 1:\n            return parts[0]\n        return StreamingParseResult(\n            normal_text=\"\".join(p.normal_text for p in parts),\n            calls=[c for p in parts for c in p.calls],\n        )\n\n    def parse_streaming_segments(\n        self, new_text: str, tools: List[Tool]\n    ) -> List[StreamingParseResult]:\n        \"\"\"Each segment contains text followed by zero or more call deltas.\"\"\"\n"
+      ],
+      [
+        250,
+        255,
+        "        segments = []\n"
+      ],
+      [
+        418,
+        418,
+        "            # A decoding step can contain both the final '}' and the separator\n            # before a second call. End the old segment before emitting text.\n            if calls and not self.is_inside_tool_call:\n                segments.append(\n                    StreamingParseResult(\n                        normal_text=\"\".join(normal_text_chunks), calls=calls\n                    )\n                )\n                calls = []\n                normal_text_chunks = []\n\n"
+      ],
+      [
+        470,
+        472,
+        "        if calls or normal_text_chunks or not segments:\n            segments.append(\n                StreamingParseResult(normal_text=\"\".join(normal_text_chunks), calls=calls)\n            )\n        return segments\n"
+      ]
+    ]
+  ],
+  "sglang/srt/layers/attention/linear/kernels/gdn_triton.py": [
+    "a4239b752afe1433e306859d2fd439f95d26c510851fd5b94c3d2823feb141db",
+    "25d05c352b45d3dde8296666c0f2ef17790be7ac4b0182e5aad930a382c33495",
+    [
+      [
+        260,
+        260,
+        "            tuned=(q.shape[-2:]==(16,128) and v.shape[-2:]==(48,128) and ssm_states.dtype==torch.float32 and q.size(1)<=16)\n            if tuned and not hasattr(self,'_rsi_tile'):\n                print('RSI verify GDN BV16',q.shape,v.shape,ssm_states.dtype,flush=True)\n                self._rsi_tile=True\n"
+      ],
+      [
+        261,
+        261,
+        "                kernel_cfg=dict(BV=16,num_warps=1) if tuned else None,\n"
+      ]
+    ]
+  ],
+  "sglang/srt/layers/attention/qsa/exact_topk.py": [
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "e72282ed298f7eb8a668e3d0d7d2f9557b89e7f32cdf9dbe9b05ab384080c0a3",
+    "exact_topk.py"
+  ],
+  "sglang/srt/layers/attention/qsa/kernel.py": [
+    "d81b5bfa1c110f8096cb431e09acf6ce8d26d882a0aafff3575cf7591cec36c8",
+    "605691e5cd82212ab232faad83113eaafc425f1f7804eb5a157f74869609f349",
+    [
+      [
+        34,
+        37,
+        "            from sglang.srt.layers.attention.qsa.exact_topk import masked_topk\n"
+      ],
+      [
+        38,
+        39,
+        "            return masked_topk(logits, lengths, topk=512, row_starts=starts)\n"
+      ]
+    ]
+  ],
+  "sglang/srt/layers/attention/qsa/qsa_indexer.py": [
+    "6d2d01dfe4f4181fd3a3d67a5893047aadb60dd4f789edaffec93788a88054f0",
+    "35e159cd418dd3fa182891832a4880049292237636ce643b8ab9a6d15ae8be36",
+    [
+      [
+        558,
+        562,
+        "            # Decode and target verification share the exact QSA selector.\n            from sglang.srt.layers.attention.qsa.exact_topk import masked_topk\n"
+      ],
+      [
+        563,
+        564,
+        "            block_indices = masked_topk(\n"
+      ]
+    ]
+  ],
+  "sglang/srt/layers/attention/qsa/radix.hip": [
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "5ab05ce6f8db89618441b7864c7cfcb101597fc079ae6c700811e3a3dcf99435",
+    "radix.hip"
+  ],
+  "sglang/srt/layers/attention/qsa/rsi_attention.py": [
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "56eb2ce43edcdc180398145d9e5539a93924c615c609dae865db4ab498c08552",
+    "rsi_attention.py"
+  ],
+  "sglang/srt/layers/attention/qsa/rsi_pack.py": [
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "86a07fad6a8b995a188ea3939b3d0a8ac2a7b5428029f2522725a42d8b39d9c9",
+    "rsi_pack.py"
+  ],
+  "sglang/srt/layers/attention/qsa/sparse_attn.py": [
+    "b2762b938e68f4ee626a2316939158f9419ef9ae3693980e1351d95e58af7881",
+    "e62aaa5d692a5e9009f4d7dba579f6ee8c2170ed781555411db1698bf99fa482",
+    [
+      [
+        762,
+        762,
+        "    if (k.dtype==torch.float8_e4m3fn and out_k.dtype==torch.bfloat16 and k.is_contiguous()\n            and v.is_contiguous() and indices.is_contiguous() and req_to_token.stride(1)==1\n            and k.shape[1:]==(2,64,256) and v.shape[1:]==(2,256,64) and page_size==64\n            and topk==2051 and 0<batch<=32 and out_k.is_contiguous() and out_v.is_contiguous()):\n        from sglang.srt.layers.attention.qsa.rsi_pack import pack\n        return pack(k,v,req_to_token,req_indices,indices,seq_lens,cu_k,out_k,out_v,batch,topk,page_size,\n                    _unit_scale(k_scale),_unit_scale(v_scale),64,32,2)\n"
+      ]
+    ]
+  ],
+  "sglang/srt/layers/attention/qwen_sparse_attn_backend.py": [
+    "8360f19045483d4cde2d206cbbbe81f4b77244fc6fa5f945bc2fabfd6dcdd982",
+    "68233e5d492aa085bc0a1aace276f639f4f06bb255c0cf55deec6da99456ba7a",
+    [
+      [
+        2054,
+        2054,
+        "        if (is_hip() and layout==\"hcu_fa\" and packed_k.dtype==packed_v.dtype==q.dtype==torch.bfloat16\n                and q.shape==(batch,24,256) and packed_k.shape[1:]==packed_v.shape[1:]==(2,256)\n                and packed_k.is_contiguous() and packed_v.is_contiguous() and topk==2051\n                and 0<batch<=32 and valid_counts.is_contiguous() and cu_seqlens_k.is_contiguous()):\n            from sglang.srt.layers.attention.qsa.rsi_attention import attention\n            return attention(q,packed_k,packed_v,cu_seqlens_k,valid_counts,layer.scaling,32,2,2).reshape(batch,-1)\n"
+      ]
+    ]
+  ],
+  "sglang/srt/layers/hc_mix_triton.py": [
+    "4cca5abd2a9c343373d4abf851c0759aa6bd81d24f70830e46113ccaca1f8a4d",
+    "38b851bf16d1b3f3a49f6e29b0374e87ee1fce45ea01bd52a8b025a21563966a",
+    [
+      [
+        32,
+        33,
+        "_FUSED_MIX_MAX_ROWS = 0\n"
+      ]
+    ]
+  ],
+  "sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py": [
+    "47f43573ef7403d4f4d9943aca8556c444ed641522a29afa799ec38b20de4775",
+    "7491ea7d81584c7c1c580dc380a609d14b2fe299465a0b5985341b7b7bc74707",
+    [
+      [
+        846,
+        846,
+        "@triton.jit\ndef _local_end(experts, total, local_total, B: tl.constexpr, CAP: tl.constexpr):\n    limit = tl.load(total)\n    ix = tl.arange(0,CAP)\n    # HCU align sorts the sentinel last. Never inspect unused slots.\n    e = tl.load(experts+ix,mask=ix*B<limit,other=-1)\n    tl.store(local_total,tl.min(tl.where(e<0,ix*B,limit),0))\n\n\n@triton.jit\ndef _local_sum(x, ids, out, scale: tl.constexpr, K: tl.constexpr, H: tl.constexpr, D: tl.constexpr):\n    row = tl.program_id(0)\n    col = tl.program_id(1)*D+tl.arange(0,D)\n    acc = tl.zeros((D,),tl.float32)\n    # Preserve top-k summation order. Never read remote slots, including empty rows.\n    for j in tl.static_range(K):\n        expert = tl.load(ids+row*K+j)\n        if expert >= 0:\n            val = tl.load(x+(row*K+j)*H+col,mask=col<H,other=0.)\n            acc += val.to(tl.float32)\n    tl.store(out+row*H+col, acc*scale,mask=col<H)\n\n\n\n"
+      ],
+      [
+        961,
+        961,
+        "\n    local_only = (_is_hcu and filter_expert and not no_combine and not hooks\n                  and not use_fused_moe_sum_all_reduce and not down_moe_use_tma\n                  and not fuse_swiglu_interleaved and activation==\"silu\" and is_gated\n                  and gemm1_alpha is None and gemm1_limit is None and swiglu_limit is None\n                  and w1.dtype == w2.dtype == hidden_states.dtype == torch.bfloat16\n                  and E==64 and N==1280 and topk==10 and w2.shape[1]==2560\n                  and 4096<=num_tokens<=32768 and topk_ids.is_contiguous()\n                  and out_hidden_states.is_contiguous() and not _use_aiter)\n    # EP8 BF16 projection. Widen only N. Keep K blocking, expert order,\n    # alignment, activation, accumulation and reduction unchanged.\n    if (_is_hcu and filter_expert and not hooks and not no_combine and\n            not down_moe_use_tma and not fuse_swiglu_interleaved and\n            E == 64 and N == 1280 and w2.shape[1:] == (2560,640) and topk == 10 and\n            w1.dtype == w2.dtype == hidden_states.dtype == torch.bfloat16 and\n            1 <= num_tokens <= 256 and config['BLOCK_SIZE_M']==16 and\n            config['BLOCK_SIZE_K']==64 and down_config is None):\n        config=dict(config,BLOCK_SIZE_N=128,num_warps=4,num_stages=2)\n        # Decode and other small EP groups: block-16 stable order, two-wave W13/W2.\n        if (64<=num_tokens<=256 and not use_fused_moe_sum_all_reduce and not _use_aiter\n                and activation==\"silu\" and is_gated and gemm1_alpha is None\n                and gemm1_limit is None and swiglu_limit is None and b1 is None and b2 is None\n                and a1_q is None and a1_scale is None and a2_scale is None\n                and w1_scale is None and w2_scale is None and not apply_router_weight_on_input\n                and topk_ids.is_contiguous() and topk_ids.dtype==torch.int32\n                and topk_weights.is_contiguous() and out_hidden_states.is_contiguous()\n                and hidden_states.is_contiguous() and w1.is_contiguous() and w2.is_contiguous()\n                and w1.shape==(64,1280,2560) and w2.shape==(64,2560,640)):\n            from .rsi_wide import compact\n            return compact(hidden_states,w1,w2,topk_weights,topk_ids,sorted_token_ids,expert_ids,\n                           num_tokens_post_padded,out_hidden_states,16,\n                           1.0 if routed_scaling_factor is None else routed_scaling_factor,\n                           (64,64,2,2,1),(128,64,2,2,1))\n        if num_tokens not in _tile_n128_seen:\n            _tile_n128_seen.add(num_tokens)\n            print(f\"EP8 projection N128 M={num_tokens} config={config}\",flush=True)\n    if local_only:\n        valid = torch.empty_like(num_tokens_post_padded)\n        _local_end[(1,)](expert_ids,num_tokens_post_padded,valid,\n                        config[\"BLOCK_SIZE_M\"],triton.next_power_of_2(expert_ids.numel()))\n        # Large contiguous BF16. Reuse the sorted local prefix for BOTH GEMMs.\n        if (num_tokens>=8192 and config['BLOCK_SIZE_M']==64 and b1 is None and b2 is None\n                and a1_q is None and a1_scale is None and a2_scale is None and w1_scale is None and w2_scale is None\n                and not apply_router_weight_on_input and topk_weights.is_contiguous()\n                and hidden_states.is_contiguous() and w1.is_contiguous() and w2.is_contiguous()\n                and w1.shape==(64,1280,2560) and w2.shape==(64,2560,640)):\n            from .rsi_wide import compact\n            return compact(hidden_states,w1,w2,topk_weights,topk_ids,sorted_token_ids,expert_ids,\n                           valid,out_hidden_states,64,\n                           1.0 if routed_scaling_factor is None else routed_scaling_factor,\n                           (128,64,8,1,4),(128,64,4,1,1))\n"
+      ],
+      [
+        1207,
+        1207,
+        "    if local_only:\n        num_tokens_post_padded = valid\n"
+      ],
+      [
+        1287,
+        1287,
+        "    elif local_only:\n        _local_sum[(num_tokens,5)](intermediate_cache3,topk_ids,out_hidden_states,\n                                   routed_scaling_factor,topk,2560,512)\n"
+      ],
+      [
+        1850,
+        1850,
+        "\n_tile_n128_seen=set()\n"
+      ]
+    ]
+  ],
+  "sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe_triton_config.py": [
+    "022c8aa47972dd975ebf7be9c6d04ac4c60604cf705cf80c9b38e45973193d09",
+    "fb7420dadb0b119babd15f5a243ab27128224cfdcb9e49fd2f0d0ec81bd4c97e",
+    [
+      [
+        253,
+        254,
+        "        if (_is_hip and E == 64 and N == 640 and M <= 512) or M <= E or (is_marlin and M <= 32):\n"
+      ]
+    ]
+  ],
+  "sglang/srt/layers/moe/moe_runner/triton_utils/moe_align_block_size.py": [
+    "1bac7948fbe49e3ea59d0d5dbaf817d8505f34b0a6ac22938a38839d9df9967a",
+    "da538ef50d3dce858943fe7e1059bb85700ae917b68164ab96a0f03f10efccc9",
+    [
+      [
+        130,
+        130,
+        "@triton.jit\ndef _tile_count(ids, counts, n, tiles, T: tl.constexpr):\n    e = tl.program_id(0)\n    j = tl.program_id(1)\n    ix = j*T + tl.arange(0,T)\n    x = tl.load(ids+ix, mask=ix<n, other=-2)\n    tl.store(counts + e*tiles+j, tl.sum((x==e).to(tl.int32),0))\n\n\n@triton.jit\ndef _tile_offsets(counts, starts, total, tiles, E: tl.constexpr, B: tl.constexpr, P: tl.constexpr):\n    e = tl.arange(0,P)\n    c = tl.load(counts+(e+1)*tiles-1, mask=e<E, other=0)\n    aligned = tl.cdiv(c,B)*B\n    end = tl.cumsum(aligned,0)\n    tl.store(starts+e, end-aligned, mask=e<E)\n    tl.store(total, tl.sum(aligned,0))\n\n\n@triton.jit\ndef _tile_write(ids, counts, starts, sorted_ids, experts, n, tiles, T: tl.constexpr, B: tl.constexpr):\n    e = tl.program_id(0)\n    j = tl.program_id(1)\n    ix = j*T + tl.arange(0,T)\n    match = tl.load(ids+ix, mask=ix<n, other=-2) == e\n    prev = tl.load(counts+e*tiles+j-1, mask=j>0, other=0)\n    out = tl.load(starts+e) + prev + tl.cumsum(match.to(tl.int32),0) - 1\n    tl.store(sorted_ids+out, ix, mask=match)\n    tl.store(experts+out//B, e, mask=match & (out%B == 0))\n\n\ndef _tile_align(ids, e, b, sorted_ids, experts, total):\n    n = ids.numel()\n    t = 1024\n    tiles = triton.cdiv(n,t)\n    counts = torch.empty((e,tiles),device=ids.device,dtype=torch.int32)\n    starts = torch.empty((e,),device=ids.device,dtype=torch.int32)\n    _tile_count[(e,tiles)](ids,counts,n,tiles,t)\n    if tiles > 1:\n        counts = torch.cumsum(counts,dim=1,dtype=torch.int32)\n    _tile_offsets[(1,)](counts,starts,total,tiles,e,b,triton.next_power_of_2(e))\n    _tile_write[(e,tiles)](ids,counts,starts,sorted_ids,experts,n,tiles,t,b)\n\n\n\n"
+      ],
+      [
+        140,
+        140,
+        "    if numel >= 128 and num_experts == 65 and topk_ids.is_contiguous():\n        return _tile_align(topk_ids, num_experts, block_size, sorted_ids, expert_ids, num_tokens_post_pad)\n"
+      ],
+      [
+        273,
+        273,
+        "        if (num_experts==64 and topk_ids.dtype==torch.int32 and\n                topk_ids.is_contiguous() and not ignore_invalid_expert and\n                block_size==16 and 0<topk_ids.numel()<=2560):\n            rc=_align_small(topk_ids.data_ptr(),topk_ids.numel(),block_size,\n                sorted_ids.data_ptr(),expert_ids.data_ptr(),num_tokens_post_pad.data_ptr(),\n                sorted_ids.numel(),torch.cuda.current_stream(topk_ids.device).cuda_stream)\n            if rc: raise RuntimeError(f'EP route ordering launch error {rc}')\n            if topk_ids.numel() not in _align_seen:\n                _align_seen.add(topk_ids.numel())\n                print(f'Fused stable EP order n={topk_ids.numel()}',flush=True)\n            return sorted_ids, expert_ids, num_tokens_post_pad\n"
+      ],
+      [
+        455,
+        455,
+        "\nimport ctypes as _ct\nfrom pathlib import Path as _Path\n_align_small=_ct.CDLL(str(_Path(__file__).with_name(\"order.so\"))).launch_align\n_align_small.argtypes=[_ct.c_void_p,_ct.c_int,_ct.c_int,_ct.c_void_p,_ct.c_void_p,_ct.c_void_p,_ct.c_int,_ct.c_void_p]\n_align_seen=set()\n"
+      ]
+    ]
+  ],
+  "sglang/srt/layers/moe/moe_runner/triton_utils/order.hip": [
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "0464fabbc29fb2458de7fc86b3f2eb5c08fdec9671082138e69cc4f4e37e3974",
+    "order.hip"
+  ],
+  "sglang/srt/layers/moe/moe_runner/triton_utils/rsi_wide.py": [
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "2479a526383d7bc489c98de8b442ecbbff91db7c84d2eb10171795ecc913ad00",
+    "rsi_wide.py"
+  ],
+  "sglang/srt/managers/scheduler.py": [
+    "385de9408d0e49a17ff37195c687b030273e382a977d220e7f761dce56cfa0b6",
+    "9fd8c0f34678af59ff24fa055d98a4f54562143bc43d5064df09036c839a7279",
+    [
+      [
+        4231,
+        4231,
+        "            # Donate a checkpoint at a shared page before the private tail.\n            # Only change the last chunk of a continuing prefill. The tree still\n            # validates the complete cache key and decides whether to reuse it.\n            r = self.chunked_req\n            page = adder.page_size\n            ids = r.full_untruncated_fill_ids\n            prefix = len(r.prefix_indices)\n            remaining = len(ids) - prefix\n            if (self.waiting_queue and self.dllm_config is None and page == 64\n                    and prefix % page == 0 and adder.rem_chunk_tokens is not None\n                    and 4 * page <= remaining <= adder.rem_chunk_tokens):\n                boundary = (len(ids) - 1) // page * page\n                common = ids[:boundary]\n                for other in self.waiting_queue[:8]:\n                    if (len(other.origin_input_ids) > boundary\n                            and other.origin_input_ids[:boundary] == common):\n                        adder.rem_chunk_tokens = boundary - prefix\n                        logger.info(\"Shared page checkpoint prefix=%d boundary=%d tail=%d\",\n                                    prefix, boundary, len(ids)-boundary)\n                        break\n"
+      ]
+    ]
+  ],
+  "sglang/srt/mem_cache/qsa_kv_pool.py": [
+    "fa9245bc6d4ea6a33e53dbf652232e5988ea7198d841c998cdd5357c57beda45",
+    "d2dabd0de4a5bb623fad626c47f4048aa3c85d09c41ec7428dbc1ea7eb2a6faf",
+    [
+      [
+        60,
+        60,
+        "    nrows=loc.numel()\n    # Bound the inverse reduction to eight full 256-row tiles. For a\n    # large destination the pairwise election is capped at 1024 rows.\n    ring=0<buffer.shape[0]<=64\n    if ((ring and 32<=nrows<=2048 or buffer.shape[0]>64 and 8<=nrows<=1024)\n            and buffer.is_contiguous() and buffer.shape[1:]==values.shape[1:]\n            and buffer[0].numel() in (3,128) and buffer.untyped_storage().data_ptr()!=values.untyped_storage().data_ptr()):\n        from .rsi_reducekv import scatter\n        return scatter(buffer,loc,values)\n"
+      ]
+    ]
+  ],
+  "sglang/srt/mem_cache/rsi_reducekv.py": [
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "078e45692102f63a0fe34fd9f4f8933adbaafa6c5796e386223509f293b27dc4",
+    "rsi_reducekv.py"
+  ],
+  "sglang/srt/model_executor/forward_batch_info.py": [
+    "3623d8ccffc5b3b4d88bf74979a1a3c654441429e280dab03e7c2933f1553273",
+    "ea65ee5d637d86b739c67fc5708f066b1ebd0f63cc9104a5dbfb17f3eed556b8",
+    [
+      [
+        993,
+        993,
+        "            if model_runner.model_config.model_is_mrope:\n                ret.mrope_positions = ret.positions.new_empty((3, 0))\n"
+      ]
+    ]
+  ],
+  "sglang/srt/models/qwen4_exp.py": [
+    "e08f0fdf6e30828effc72cae2e6cb5e40b8bdfa0310311bd99f8f340d65ab248",
+    "4ac519284868c738508643d600eab8292b8711efd8f0d1c0d3954f4625ed10f6",
+    [
+      [
+        2074,
+        2074,
+        "            if not hasattr(_record_moe_shape, \"seen\"):\n                _record_moe_shape.seen = set()\n            _record_moe_shape(forward_batch,local_hidden_states.shape[0],hidden_states.shape[0])\n"
+      ],
+      [
+        2991,
+        2991,
+        "\n\ndef _record_moe_shape(batch, local, total):\n    key = (batch.forward_mode, local, total, torch.cuda.is_current_stream_capturing())\n    if key not in _record_moe_shape.seen and len(_record_moe_shape.seen) < 80:\n        _record_moe_shape.seen.add(key)\n        if get_tp_group().rank_in_group == 0:\n            print(f\"MoE actual mode={key[0]!r} local={local} total={total} capture={key[3]} padding={batch.dp_padding_mode!r}\",flush=True)\n"
+      ]
+    ]
+  ]
+}

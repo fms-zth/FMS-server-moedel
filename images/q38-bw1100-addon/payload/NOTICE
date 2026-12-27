@@ -1,0 +1,6 @@
+FMS Qwen3.8-Flash-Next tile_tools v1 for BW1101.
+FMS changes to SGLang (Apache 2.0, see LICENSE.sglang), including idle
+mRoPE, QSA, MoE, scheduling and tool handling. Retain all upstream notices.
+SGLang copyright its authors and contributors, https://github.com/sgl-project/sglang
+Obtain the Hygon distribution, runtime and Qwen model separately under
+their respective terms. No model, vendor image or compiled library included.

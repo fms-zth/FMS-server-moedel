@@ -1,5 +1,7 @@
 # Qwen3.8-Flash-Next · 8 × H20
 
+[海光 BW1100 八卡独立镜像、实测与部署](../images/q38-bw1100-addon/README.md)（实测 BW1101，tile_tools v1）
+
 [总览与启动流程](../README.md) · [固定权重、镜像与依赖](../images/README.md) · [原生采样逐批数据](training.csv) · [工具回放](a2.csv)
 
 2026-12-17 至 19，节点一。上游 lmsysorg/sglang:v1.0.0-cu130，SGLang 1.0.0 源码 168f85b3a1d85935da845cef2dd7fdd777329db1，BF16、上下文 262144、NEXTN 3 步、草稿 4。F64 为 HiCache 上线对照，F67 v2 在 12 月 18 日隔离验收后于 19 日上线。12 月 21 日入口已经指向后续工具流版本。本页记录历史版本。

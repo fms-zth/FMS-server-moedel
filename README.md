@@ -2,7 +2,7 @@
 
 这里展示已在八卡服务器上部署、优化和实测的推理方案。先按硬件和输入输出长度找到相近负载，再比较首字延迟与整机吞吐，选定配置后查看[镜像与权重](images/README.md)、[启动脚本](launch.py)和各表下的复测入口。
 
-[DeepSeek · 8 × BW1101](#deepseek) · [Qwen3.8 · 8 × H20](#qwen38) · [Qwen4 · 8 × H20](#qwen4) · [F67 v2 一键部署](images/q38-f67-addon/README.md)
+[Qwen3.8 · 海光 BW1100 八卡](#qwen38-bw1100) · [DeepSeek · 8 × BW1101](#deepseek) · [Qwen3.8 · 8 × H20](#qwen38) · [Qwen4 · 8 × H20](#qwen4) · [F67 v2 一键部署](images/q38-f67-addon/README.md)
 
 **如何读表**　In / Out 是每条输入 / 输出的实测 token 数，变长回放另标均值。Prompt 是每批独立题数。Concurrency 在单路请求表中指并发上限，在多路采样表中列提交序列数和实际运行峰值。原生 n=8 每题提交 8 路采样，16 题对应 16 个父请求、128 路输出。
 
@@ -38,6 +38,17 @@
 [配置、控制组与复测步骤](deepseek/README.md) · [全量并发扫描](deepseek/matrix.md) · [逐请求](deepseek/requests.csv) · [逐轮](deepseek/rounds.csv) · [分组汇总](deepseek/fixed.csv) · [定长客户端](deepseek/ab_bench.py)
 
 训练采样另用 B0 对照。[C66](deepseek/C66/batches.csv) 八批合并吞吐虽比 [C53](deepseek/C53/batches.csv) 高 0.82%，GSM8K 正确数 1279/1319 低于 B0 的 1282/1319，未通过精度验收。
+
+## Qwen3.8 BW1100
+
+**Qwen3.8-Flash-Next · 实测 8 × BW1101**，2026 年 12 月 24 日。父版 tile，BF16、FP8 KV、TP8、注意力 DP8、EP8。4 题各 8 个独立会话，初始 49152，每轮实出 1024，轮间追加 29 token 并等待 0 到 5 秒。此协议与下方 H20 多路采样分开统计。
+
+|路由|并发|轮数|批数|首轮 TTFT s|后四轮单路 tok/s|整机 tok/s|
+|---|---:|---:|---:|---:|---:|---:|
+|同题固定|32|5|2|19.324|38.357|935.82|
+|轮询|32|5|1|37.186|40.667|812.80|
+
+[海光一键部署与复算](images/q38-bw1100-addon/README.md) · [下载 OCI 增量](https://github.com/fms-zth/FMS-server-moedel/releases/tag/q38-bw1100-tile-tools-v1)。发布版 tile_tools 通过 1187 个分片和 56 个工具场景，未重测吞吐。
 
 ## Qwen3.8
 
@@ -100,6 +111,8 @@
 [配置、TP2 DP4 对照与复测步骤](qwen4/README.md) · [含预热的逐批记录](qwen4/hicache.csv) · [三组延迟和吞吐对照](qwen4/comparison.csv) · [n=8 合成压测](rollout.py)
 
 ## Qwen3.8-Flash-Next 一键部署
+
+海光八卡请使用[独立部署脚本](images/q38-bw1100-addon/README.md)。以下为 H20。
 
 [Docker Hub · F67 v2 独立优化包](https://hub.docker.com/r/fengmisong/fms-qwen38-flash-next/tags?name=f67-v2-addon-b638984-d1906385e808) · [固定权重](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/tree/812d96e10a0dd82b69d749e68693698cf6c36daa) · [拉取摘要、预检与停止](images/q38-f67-addon/README.md)
 
